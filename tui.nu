@@ -66,6 +66,7 @@ export def _tui-state-set [
     state: record # State record to write
 ]: nothing -> record {
     $state | save --force $path
+    try { ^chmod 600 $path } catch { }
     $state
 }
 

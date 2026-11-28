@@ -655,8 +655,11 @@ def build-cut-args [
   audio_idx: any
   sub_idx: any
 ] {
-  mut args = ["-i", $file, "-ss", $start, "-to", $end]
-  $args = ($args | append ["-map", "0:0"])
+  # Seek before -i (input-side): output-side -ss/-to with stream copy drops
+  # B-frame video packets entirely, producing audio-only cuts.
+  mut args = ["-ss", $start, "-to", $end, "-i", $file]
+  # Map the first video by type: stream 0 is audio on some phone recordings.
+  $args = ($args | append ["-map", "0:v:0"])
   if ($audio_idx | is-not-empty) {
     $args = ($args | append ["-map", $"0:($audio_idx)"])
   }

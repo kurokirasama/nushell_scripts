@@ -1828,7 +1828,8 @@ export def "obs tui" [
 # Phase 5: h tui / htui (Habitica)
 # ==============================================================================
 
-# Return sortable column list for a Habitica task type.
+# Return the visible/selection column list for a Habitica task type.
+# `created` is sort-only and deliberately excluded (see `_h-tui-cycle-columns`).
 def _h-tui-sort-columns [task_type: string, --hide-extra]: nothing -> list<string> {
     let cols = match $task_type {
         "todos" => ["text" "tags" "due" "checklist"]
@@ -1840,6 +1841,30 @@ def _h-tui-sort-columns [task_type: string, --hide-extra]: nothing -> list<strin
         $cols | where { |c| $c not-in ["tags" "due" "due_today"] }
     } else {
         $cols
+    }
+}
+
+# Return the default sort column for a Habitica task type.
+export def _h-tui-default-sort-col [task_type: string]: nothing -> string {
+    match $task_type {
+        "dailys" => "frequency"
+        _ => "created"
+    }
+}
+
+# Return whether the default sort for a task type is descending (newest first).
+export def _h-tui-default-sort-reverse [task_type: string]: nothing -> bool {
+    $task_type != "dailys"
+}
+
+# Return sort-only cycle columns: `created` first for todos/habits.
+# Visible table columns (and search columns) must not include `created`.
+def _h-tui-cycle-columns [task_type: string, st: record]: nothing -> list<string> {
+    let vis = (_h-tui-visible-cols $task_type $st)
+    if $task_type == "dailys" {
+        $vis
+    } else {
+        ["created"] ++ $vis
     }
 }
 
@@ -1966,6 +1991,7 @@ export def _h-tui-sort-raw [
     }
     let keyed = $raw_tasks | each { |t|
         let key_val = match $column {
+            "created" => ($t.createdAt? | default "")
             "text" => ($t.text? | default "")
             "tags" => (_h-tui-tag-labels ($t.tags? | default []) $tags_map)
             "due" => {
@@ -1997,9 +2023,9 @@ export def _h-tui-init-state [
         tags_map: null
         cache: { todos: null, habits: null, dailys: null }
         sort: {
-            todos: { col: "text", reverse: false }
-            habits: { col: "text", reverse: false }
-            dailys: { col: "frequency", reverse: false }
+            todos: { col: (_h-tui-default-sort-col "todos"), reverse: (_h-tui-default-sort-reverse "todos") }
+            habits: { col: (_h-tui-default-sort-col "habits"), reverse: (_h-tui-default-sort-reverse "habits") }
+            dailys: { col: (_h-tui-default-sort-col "dailys"), reverse: (_h-tui-default-sort-reverse "dailys") }
         }
         preview: "off"
         hide_extra_cols: false
@@ -2071,7 +2097,7 @@ export def _h-tui-toggle-cols [
     let next_sort = if $hide {
         $cur_sort | transpose k v | reduce -f {} { |it, acc|
             let s_rec = if ($it.v.col? | default "text") in $hidden_set {
-                { col: "text", reverse: false }
+                { col: (_h-tui-default-sort-col $it.k), reverse: (_h-tui-default-sort-reverse $it.k) }
             } else {
                 $it.v
             }
@@ -2112,10 +2138,11 @@ export def _h-tui-cycle-sort [
 ]: nothing -> record {
     let cur = _tui-state-get $state_path { active_type: "todos", sort: {}, hide_extra_cols: false }
     let active = $cur.active_type? | default "todos"
-    let cols = _h-tui-visible-cols $active $cur
-    let cur_s = ($cur.sort? | default {} | get -o $active) | default { col: ($cols | first), reverse: false }
+    let cols = _h-tui-cycle-columns $active $cur
+    let cur_s = ($cur.sort? | default {} | get -o $active) | default { col: (_h-tui-default-sort-col $active), reverse: (_h-tui-default-sort-reverse $active) }
     let next = _tui-cycle-sort $cols $cur_s.col $cur_s.reverse
-    let next_sort = ($cur.sort? | default {}) | upsert $active { col: $next.column, reverse: $next.reverse }
+    let next_reverse = if $next.column == (_h-tui-default-sort-col $active) { (_h-tui-default-sort-reverse $active) } else { $next.reverse }
+    let next_sort = ($cur.sort? | default {}) | upsert $active { col: $next.column, reverse: $next_reverse }
     _tui-state-merge $state_path { sort: $next_sort }
 }
 
@@ -2126,8 +2153,7 @@ export def _h-tui-flip-sort [
 ]: nothing -> record {
     let cur = _tui-state-get $state_path { active_type: "todos", sort: {}, hide_extra_cols: false }
     let active = $cur.active_type? | default "todos"
-    let cols = _h-tui-visible-cols $active $cur
-    let cur_s = ($cur.sort? | default {} | get -o $active) | default { col: ($cols | first), reverse: false }
+    let cur_s = ($cur.sort? | default {} | get -o $active) | default { col: (_h-tui-default-sort-col $active), reverse: (_h-tui-default-sort-reverse $active) }
     let next_sort = ($cur.sort? | default {}) | upsert $active { col: $cur_s.col, reverse: (not $cur_s.reverse) }
     _tui-state-merge $state_path { sort: $next_sort }
 }
@@ -2167,8 +2193,7 @@ export def _h-tui-state-rows [
     let active = $st.active_type? | default "todos"
     let tags_map = $st.tags_map? | default {}
     let raw_tasks = ($st.cache? | default {} | get -o $active) | default []
-    let cols = _h-tui-visible-cols $active $st
-    let s = ($st.sort? | default {} | get -o $active) | default { col: ($cols | first), reverse: false }
+    let s = ($st.sort? | default {} | get -o $active) | default { col: (_h-tui-default-sort-col $active), reverse: (_h-tui-default-sort-reverse $active) }
     let sorted = _h-tui-sort-raw $active $raw_tasks $tags_map $s.col --reverse=$s.reverse
     let base_rows = _h-tui-rows $active $sorted $tags_map
     let with_content = if ($st.content_search? | default false) and ($base_rows | is-not-empty) {
@@ -2567,7 +2592,7 @@ export def _h-build-help-ui []: nothing -> any {
         { Key: "/" Action: "Filter active pane (Enter with query focuses tasks; / resets)" }
         { Key: "ctrl+u" Action: "Clear active search filter" }
         { Key: "Shift+G / m" Action: "Toggle content search (notes/checklist) / match mode (exact vs fuzzy)" }
-        { Key: "o / r" Action: "Cycle sort column / Reverse sort direction (per type)" }
+        { Key: "o / r" Action: "Cycle sort column (default order first) / Reverse sort direction (per type)" }
         { Key: "c / enter" Action: "Complete highlighted Todo or Daily" }
         { Key: "+ / -" Action: "Score highlighted Habit up / down" }
         { Key: "a" Action: "Add a new task of the active type" }
@@ -2801,8 +2826,14 @@ export def _h-build-ui [
             status_msg: ""
         }
         let active = $st.active_type? | default "todos"
-        let cols = _h-tui-visible-cols $active $st
-        let s = ($st.sort? | default {} | get -o $active) | default { col: ($cols | first), reverse: false }
+        let s_raw = (($st.sort? | default {} | get -o $active) | default {})
+        let s_raw = (if (($s_raw | describe) | str starts-with "record") { $s_raw } else { {} })
+        let valid_cols = (_h-tui-cycle-columns $active $st)
+        let s = if (($s_raw.col? | default "") in $valid_cols) {
+            $s_raw
+        } else {
+            { col: (_h-tui-default-sort-col $active), reverse: ($s_raw.reverse? | default (_h-tui-default-sort-reverse $active)) }
+        }
         let arrow = if ($s.reverse? | default false) { "↓" } else { "↑" }
         let pv_txt = $st.preview? | default "off"
         let cols_txt = if ($st.hide_extra_cols? | default false) { "compact" } else { "all" }

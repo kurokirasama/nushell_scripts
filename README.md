@@ -202,7 +202,7 @@ Built on Nushell's native `tui` command family (0.116+), `tui.nu` provides inter
 * `monitor`: Interactive table/record/list/text live monitor with `until` predicate, `p` pause, `r` refresh, and `--plain`/no-TTY fallback.
 * `t ui`: Transmission JSON-RPC TUI replacing `tremc`, with Unicode progress bars, raw numeric column sorting, multi-select, start/stop/remove-done/remove-delete, turtle toggle, info/stats preview pane, and multi-line/clipboard add form.
 * `obs tui`: Three-pane Obsidian vault browser (expandable folder tree, direct-child notes table, Markdown preview via `glow`/`bat`), `/` fuzzy filter, `g` global filter, `n` new note, and `ox` editing.
-* `h tui` / `htui`: Habitica TUI for switching Todos/Habits/Dailys (`1`/`2`/`3`), per-type sorting, notes/checklist preview, completing, habit scoring (`+`/`-`), deleting, and type-specific add forms.
+* `h tui` / `htui`: Habitica TUI for switching Todos/Habits/Dailys (`1`/`2`/`3`), per-type sorting (default: newest-first creation order for todos/habits, frequency for dailys; for todos/habits the `o` cycle starts with `created`), notes/checklist preview, completing, habit scoring (`+`/`-`), deleting, and type-specific add forms.
 * `skills tui`: Agent Skills browser over `SKILL.md` frontmatter with `/` fuzzy search, Markdown preview, `Enter` full-screen `mdfried`/`glow -p`, `e` edit in `ox`, and `l` skill file browser.
 
 ### update_apps
