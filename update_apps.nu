@@ -994,7 +994,7 @@ export def run-cachyos-cargo-pkgs [dry_run: bool]: nothing -> nothing {
   }
 }
 export def run-cachyos-uv-tools [dry_run: bool]: nothing -> nothing {
-  for cmd in ["apps-update linecast", "apps-update subliminal", "apps-update whisper", "apps-update nvitop", "apps-update notebooklm-mcp"] {
+  for cmd in ["apps-update linecast", "apps-update subliminal", "apps-update whisper", "apps-update nvitop", "apps-update notebooklm-mcp", "apps-update overleaf-mcp"] {
     if $dry_run { print $"[DRY-RUN] Would execute: ($cmd)" } else { try { bash -c $cmd | ignore } catch {|e| print (echo-y $"Warning ($cmd): ($e.msg)") } }
   }
   for tool in ["termdown", "tldr"] {
@@ -3090,6 +3090,40 @@ export def "apps-update notebooklm-mcp" [] {
   }
 }
 
+#update overleaf-latex-mcp and overleaf-sync
+export def "apps-update overleaf-mcp" [] {
+  for pkg in ["overleaf-latex-mcp", "overleaf-sync"] {
+    if (which uv | is-not-empty) {
+      if $pkg == "overleaf-latex-mcp" {
+        uv tool install --upgrade --with "mcp<2" $pkg
+      } else {
+        let installed = (try { (uv tool list | lines | any { $in =~ $"^($pkg) " }) } catch { false })
+        if $installed {
+          uv tool upgrade $pkg
+        } else {
+          uv tool install $pkg
+        }
+      }
+    } else if (which pipx | is-not-empty) {
+      let pipx_installed = (try { (pipx list --short | lines | any { $in =~ $"^($pkg) " }) } catch { false })
+      if $pipx_installed {
+        pipx upgrade $pkg
+      } else {
+        pipx install $pkg
+      }
+      if $pkg == "overleaf-latex-mcp" {
+        try { pipx inject overleaf-latex-mcp "mcp<2" } catch {}
+      }
+    } else {
+      if $pkg == "overleaf-latex-mcp" {
+        pip install -U $pkg "mcp<2"
+      } else {
+        pip install -U $pkg
+      }
+    }
+  }
+}
+
 #update windows zed
 export def "apps-update zed-windows" [] {
     let path = "~/rclone" | path join $env.MY_ENV_VARS.gdrive_mount_point | path join "Public/Software" | path expand
@@ -4025,6 +4059,9 @@ export def is-app-installed [app_name: string]: nothing -> bool {
     "notebooklm-mcp": ["notebooklm-mcp", "nlm"]
     "gemini-notebook-mcp": ["notebooklm-mcp", "nlm"]
     "gemini-notebook-mcp-cli": ["notebooklm-mcp", "nlm"]
+    "overleaf-mcp": ["overleaf-latex-mcp", "ols", "overleaf-mcp-launcher"]
+    "overleaf-latex-mcp": ["overleaf-latex-mcp", "ols", "overleaf-mcp-launcher"]
+    "overleaf-sync": ["ols"]
     "yt-x": ["yt-x", "ytx"]
   }
 
