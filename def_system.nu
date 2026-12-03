@@ -147,19 +147,17 @@ export def link-agents [] {
     let base    = (try { $env.MY_ENV_VARS.llms_configs } catch { "~/Yandex.Disk/llms_configs" } | path expand | path join "agents")
     let src_ag  = ($base | path join "antigravity")
     let src_oc  = ($base | path join "opencode")
-    let src_cl  = ($base | path join "claude")
 
     let dest_gemini   = ($env.HOME | path join ".gemini" "agents")
     let dest_opencode = ($env.HOME | path join ".config" "opencode" "agents")
-    let dest_claude   = ($env.HOME | path join ".claude" "agents")
 
-    for src in [$src_ag, $src_oc, $src_cl] {
+    for src in [$src_ag, $src_oc] {
         if not ($src | path exists) {
             error make {msg: $"Source agents subfolder not found: ($src). Run the migration first."}
         }
     }
 
-    mkdir $dest_gemini $dest_opencode $dest_claude
+    mkdir $dest_gemini $dest_opencode
 
     # Helper: validate OpenCode frontmatter (tools must be object, not array)
     def validate-opencode-agent [file: string] {
@@ -210,23 +208,15 @@ export def link-agents [] {
         try { ^ln -sfn $agent $target } catch {}
     }
 
-    # ── Claude Code ── copy (blocks external symlinks)
-    for item in (glob ($dest_claude | path join "*")) { try { rm -rf $item } catch {} }
-    for agent in (glob ($src_cl | path join "*.md")) {
-        let target = $dest_claude | path join ($agent | path basename)
-        try { cp -f $agent $target } catch {}
-    }
-
     print (echo-g "Agent definition files linked successfully!")
 }
 
-#update global GEMINI.md, AGENTS.md, and CLAUDE.md rules
+#update global GEMINI.md and AGENTS.md rules
 export def "update-gemini-md" [] {
     let llms = try { $env.MY_ENV_VARS.llms_configs } catch { "~/Yandex.Disk/llms_configs" } | path expand
     let source = [$llms "gemini-bak.md"] | path join
     cp $source ~/.gemini/GEMINI.md -f
     cp $source ~/.config/zed/AGENTS.md -f
-    cp $source ~/.claude/CLAUDE.md -f
     
     # OpenCode global rules path
     let opencode_dir = "~/.config/opencode" | path expand

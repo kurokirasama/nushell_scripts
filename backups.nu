@@ -1055,59 +1055,6 @@ export def "agy restore" [--os: string = ""] {
 export alias "gmn backup" = agy backup
 export alias "gmn restore" = agy restore
 
-#backup claude code settings and config
-@category backup
-@search-terms claude cld backup
-export def "cld backup" [--os: string = ""] {
-  let backup_dir = (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
-  cd $backup_dir
-
-  let live_settings = [
-    ("~/.claude/settings.json" | path expand),
-    ("~/.claude.json" | path expand)
-  ] | where { |p| $p | path exists }
-  if ($live_settings | is-not-empty) {
-    cp -f ($live_settings | first) ($backup_dir | path join "settings_claude.json")
-    print (echo-g $"✓ Saved Claude Code settings to ($backup_dir)/settings_claude.json")
-  }
-
-  let claude_dir = ("~/.claude" | path expand)
-  if ($claude_dir | path exists) {
-    try { 7z max claude_config.7z $claude_dir "-xr!skills" "-xr!agents" "-xr!tasks" "-xr!projects" "-xr!cache" "-xr!session-transcripts" "-xr!node_modules" "-xr!marketplaces" "-xr!*.log" "-xr!*.tmp" } catch {}
-    print (echo-g "✓ Archived Claude Code configuration to claude_config.7z")
-  }
-}
-
-#restore claude code settings and config
-@category backup
-@search-terms claude cld restore
-export def "cld restore" [--os: string = ""] {
-  let backup_dir = (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
-  cd $backup_dir
-
-  let settings_src = ($backup_dir | path join "settings_claude.json")
-  if ($settings_src | path exists) {
-    mkdir ("~/.claude" | path expand)
-    cp -f $settings_src ("~/.claude/settings.json" | path expand)
-    cp -f $settings_src ("~/.claude.json" | path expand)
-    print (echo-g "✓ Restored Claude Code settings")
-  }
-
-  let archive = ($backup_dir | path join "claude_config.7z")
-  if ($archive | path exists) {
-    try { 7z x $archive -o($env.HOME) -y } catch {}
-  }
-
-  try {
-    link-skills
-    link-agents
-    update-gemini-md
-  } catch {}
-}
-
-export alias "claude backup" = cld backup
-export alias "claude restore" = cld restore
-
 #backup opencode settings and config
 @category backup
 @search-terms opencode opn backup

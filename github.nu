@@ -59,7 +59,7 @@ export def anonymize-env-vars [
 export def copy-scripts-and-commit [--gemini(-G) = false] {
   try { rich rule "Updating Public GitHub Repository" --style "bold cyan" } catch { print (echo-g "updating public repository...") }
   let files = ls $env.MY_ENV_VARS.nu_scripts
-    | find -v defs_private & signature & env_vars & before & send_not & deprecated & GEMINI & conductor & tests & plan & docs & todos.md & CLAUDE & AGENTS
+    | find -v defs_private & signature & env_vars & before & send_not & deprecated & GEMINI & conductor & tests & plan & docs & todos.md & AGENTS
     | append (ls $env.MY_ENV_VARS.credentials | find -v .asc | find -v credential)
   
 

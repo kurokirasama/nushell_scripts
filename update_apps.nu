@@ -965,7 +965,7 @@ def run-arch-workflow [skip_cache_cleanup: bool, skip_aur: bool, dry_run: bool] 
 
 # CachyOS category runners (ponytail: simple dispatch, add per-category logic if needed)
 export def run-cachyos-npm-pkgs [dry_run: bool]: nothing -> nothing {
-  for cmd in ["apps-update claude", "apps-update gemini", "apps-update mermaid-ascii", "apps-update mermaid-filter", "apps-update mermaid-cli", "apps-update fast-cli", "apps-update tldr", "apps-update context-mode"] {
+  for cmd in ["apps-update gemini", "apps-update mermaid-ascii", "apps-update mermaid-filter", "apps-update mermaid-cli", "apps-update fast-cli", "apps-update tldr", "apps-update context-mode"] {
     if $dry_run { print $"[DRY-RUN] Would execute: ($cmd)" } else { try { nu -c $cmd | ignore } catch {|e| print (echo-y $"Warning ($cmd): ($e.msg)") } }
   }
   for pkg in ["subsync", "puppeteer", "@google/clasp", "pyright", "byterover-cli"] {
@@ -2379,11 +2379,6 @@ export def "apps-update myffmpeg" [--force(-f)] {
   ./ffmpeg -h
 }
 
-#update claude cli
-export def "apps-update claude" [] {
-  run-npm update -g @anthropic-ai/claude-code
-}
-
 #update mermaid-ascii
 export def "apps-update mermaid-ascii" [] {
   run-npm update -g mermaid-ascii
@@ -3293,42 +3288,6 @@ export def "apps-update eza" [] {
 }
 
 
-# Check if context-mode plugin is installed in Claude Code.
-# Returns `true` if installed, `false` otherwise.
-export def check-context-mode-plugin []: nothing -> bool {
-  let list_output = try {
-    claude plugin list
-  } catch {
-    return false
-  }
-  let list_str = $list_output | into string
-  ($list_str =~ "context-mode")
-}
-
-# Install context-mode plugin in Claude Code via marketplace.
-# Returns `true` if installation succeeded, `false` if it failed.
-export def install-context-mode-plugin []: nothing -> bool {
-  print (echo-g "Installing context-mode plugin for Claude Code...")
-  let add_result = try {
-    claude plugin marketplace add mksglu/context-mode
-    true
-  } catch { |err|
-    print $"Warning: Failed to add context-mode from marketplace: ($err.msg)"
-    false
-  }
-  if not $add_result {
-    return false
-  }
-  let install_result = try {
-    claude plugin install context-mode@context-mode
-    true
-  } catch { |err|
-    print $"Warning: Failed to install context-mode plugin: ($err.msg)"
-    false
-  }
-  $install_result
-}
-
 const CONTEXT_MODE_V1_VERSION = "1.0.169"
 
 # Merge context-mode config template routing rules into gemini-bak.md
@@ -3445,20 +3404,6 @@ export def patch-context-mode-agy-plugin [
 
 # Update context-mode MCP server
 export def "apps-update context-mode" [] {
-  print (echo-g "Checking context-mode plugin for Claude Code...")
-  let plugin_installed = check-context-mode-plugin
-  if not $plugin_installed {
-    print (echo-y "context-mode not found in Claude Code plugins. Attempting installation...")
-    let install_ok = install-context-mode-plugin
-    if $install_ok {
-      print (echo-g "context-mode plugin installed successfully for Claude Code.")
-    } else {
-      print (echo-y "Warning: Could not install context-mode plugin. Continuing with config sync...")
-    }
-  } else {
-    print (echo-g "context-mode plugin is already installed in Claude Code.")
-  }
-
   run-npm update -g context-mode
 
   # Update/Reinstall context-mode plugin for agy (Antigravity CLI)
@@ -3506,7 +3451,7 @@ export def "apps-update context-mode" [] {
 
   # Sync the files
   update-gemini-md
-  print "Global GEMINI.md, AGENTS.md, and CLAUDE.md files synchronized."
+  print "Global GEMINI.md and AGENTS.md files synchronized."
 }
 
 #update markdonify-mcp
@@ -3666,7 +3611,6 @@ export def "apps-update matlab-agentic-toolkit" [
 	# Agent settings files to manage (key: file name, value: mcp key style)
 	let agent_files = [
 		{file: "settings_gemini.json",      style: "mcpServers"}
-		{file: "settings_claude.json",      style: "mcpServers"}
 		{file: "settings_antigravity.json", style: "mcpServers"}
 		{file: "settings_opencode.json",    style: "mcp"}
 	]
@@ -3963,7 +3907,7 @@ export def "matlab configure-skills" [] {
 
 	print (echo-c "\n🔧  Running setupAgenticToolkit('configure') interactively in terminal..." "cyan")
 	print (echo-c "    Select agent platforms and skill groups when prompted." "yellow")
-	print (echo-c "    (e.g. enter '1,5' for Claude Code + Gemini CLI)\n" "yellow")
+	print (echo-c "    (select Gemini CLI and OpenCode/Antigravity when prompted)\n" "yellow")
 
 	with-env { DISPLAY: "", WAYLAND_DISPLAY: "", QT_QPA_PLATFORM: "xcb" } {
 		run-external "matlab" "-nosplash" "-nodisplay" "-r" $configure_cmd
@@ -4003,7 +3947,6 @@ export def is-app-installed [app_name: string]: nothing -> bool {
     yandex: ["yandex-disk", "yandex-browser", "yandex"]
     taskerpermissions: ["adb"]
     myffmpeg: ["ffmpeg"]
-    claude: ["claude"]
     gemini: ["gemini"]
     agy: ["agy", "antigravity", "antigravity-cli"]
     agy-daemon: ["agy-daemon", "agy-remote-control"]
@@ -4467,30 +4410,7 @@ export def "apps-update ponytail" [] {
     print (echo-y "Gemini CLI not found, skipping.")
   }
 
-  # 2. Claude Code
-  if (which claude | is-not-empty) {
-    print (echo-g "Updating Ponytail for Claude Code...")
-    try {
-      let claude_installed = try {
-        let plugins = do { ^claude plugin list } | complete
-        ($plugins.stdout | str contains "ponytail@ponytail") or ($plugins.stderr | str contains "ponytail@ponytail")
-      } catch { false }
-
-      if $claude_installed {
-        ^claude plugin update ponytail@ponytail
-      } else {
-        try { ^claude plugin marketplace add DietrichGebert/ponytail } catch {}
-        ^claude plugin install ponytail@ponytail
-      }
-      print (echo-g "Claude Code Ponytail update complete.")
-    } catch { |err|
-      print (echo-r $"Failed to update Ponytail for Claude Code: ($err.msg)")
-    }
-  } else {
-    print (echo-y "Claude Code not found, skipping.")
-  }
-
-  # 3. OpenCode
+  # 2. OpenCode
   let opencode_config = "~/.config/opencode/opencode.json" | path expand
   if ($opencode_config | path exists) {
     print (echo-g "Registering Ponytail in OpenCode config...")
