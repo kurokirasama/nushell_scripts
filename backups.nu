@@ -50,7 +50,9 @@ export def "subl restore" [--os: string = ""] {
 export def "nchat backup" [--os: string = ""] {
   cd $env.MY_ENV_VARS.linux_backup
 
-  let source_dir = "~/.nchat" | path expand
+  let xdg_dir = ($env.HOME | path join ".config" "nchat")
+  let legacy_dir = ($env.HOME | path join ".nchat")
+  let source_dir = if ($xdg_dir | path exists) { $xdg_dir } else { $legacy_dir }
 
   7z max nchat_config.7z ($source_dir + "/*.conf")
 }
@@ -61,9 +63,9 @@ export def "nchat backup" [--os: string = ""] {
 export def "nchat restore" [--os: string = ""] {
   cd $env.MY_ENV_VARS.linux_backup
 
-  let dest = ($env.HOME | path join ".nchat")
+  let dest = ($env.HOME | path join ".config" "nchat")
   mkdir $dest
-  7z x nchat_config.7z $"-o($dest)" -y
+  ^7z x nchat_config.7z $"-o($dest)" "*.conf" "-x!nchat_config" -y
 }
 
 #backup gnome extensions settings
