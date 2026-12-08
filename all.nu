@@ -48,6 +48,7 @@ export use ./ai_privategpt.nu *
 # helpers (is-cachyos) at parse time, so they have to be in scope when it is parsed.
 export use ./update_apps.nu *
 export use ./backups.nu *
+export use ./quota_fetch.nu *
 export use ./agents.nu *
 export use ./github.nu *
 export use ./gmn_automatons.nu *

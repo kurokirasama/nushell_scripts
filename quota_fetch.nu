@@ -13,7 +13,7 @@
 #   update-quota-cache     - Write quota record + timestamp to cache
 #   get-cached-quota       - Read cache, return quota record (empty if cache missing)
 #   is-cache-stale         - Return true if cache is older than 600 seconds
-#   parse-agy-usage-json   - Parse `agy -p /usage --output-format json` into a quota record
+#   parse-agy-usage-json   - Parse `agy usage --json` into a quota record
 #   refresh-quota-cache    - Synchronously refresh cache from the agy CLI (lock-guarded)
 #   trigger-background-fetch - Spawn a detached refresh process
 
@@ -118,7 +118,7 @@ export def get-cached-quota-with-meta [] {
   { quota: $quota, age_sec: $age_sec, stale: ($age_sec >= $CACHE_TTL) }
 }
 
-# Parse `agy -p "/usage" --output-format json` output into a normalized quota record.
+# Parse `agy usage --json` output into a normalized quota record.
 #
 # Input:  raw JSON string from the agy CLI
 # Output: record keyed by bucket id with
@@ -177,7 +177,7 @@ export def parse-agy-usage-json [raw_json: string] {
 
 # Refresh the quota cache synchronously from the agy CLI.
 #
-# Writes a fresh quota record (+ timestamp) when `agy -p "/usage"` succeeds.
+# Writes a fresh quota record (+ timestamp) when `agy usage --json` succeeds.
 # Falls back to preserving the existing quota with a fresh timestamp when agy
 # is unavailable or returns no bucket data. Concurrent runs are lock-guarded.
 export def refresh-quota-cache [] {
@@ -201,11 +201,14 @@ export def refresh-quota-cache [] {
   try {
     let refreshed = (
       try {
-        let agy_bin = (try { which agy | get -o 0.path } catch { "" })
+        let agy_bin = (
+          $env.AGY_BIN?
+          | default (try { which agy | get -o 0.path } catch { "" })
+        )
         if ($agy_bin | is-empty) {
           {}
         } else {
-          let res = (^timeout 50 $agy_bin -p "/usage" --output-format json | complete)
+          let res = (^timeout 50 $agy_bin usage --json | complete)
           if $res.exit_code == 0 { parse-agy-usage-json $res.stdout } else { {} }
         }
       } catch { {} }
