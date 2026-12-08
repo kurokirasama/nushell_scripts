@@ -501,36 +501,188 @@ export def "cliamp-restore" [--os: string = ""] {
   }
 }
 
-# Internal helper for modular and testable Hyprland backup
+const NON_CONFIG_ARCHIVES = ["omarchy-share-overlay.7z" "systemd-user.7z" "themes-user.7z"]
+const OMARCHY_COLLECTORS = ["omarchy-agent-usage-agy" "omarchy-agent-usage-opencode"]
+const OMARCHY_QML_PANELS = [
+    { repo: "omarchy-agents-Panel.qml", rel: "shell/plugins/agents/Panel.qml" }
+    { repo: "omarchy-monitor-Panel.qml", rel: "shell/plugins/panels/monitor/Panel.qml" }
+]
+
+# Helper to archive <src_dir>/systemd/user into <dst_dir>/systemd-user.7z preserving symlinks
+def _archive-systemd-user [src_dir: string, dst_dir: string, staging_dir: string] {
+    let sd_src = ($src_dir | path join "systemd" "user")
+    if ($sd_src | path exists) {
+        let sd_arch = ($staging_dir | path join "systemd-user.7z")
+        try {
+            let res = (do {
+                cd $sd_src
+                ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $sd_arch "."
+            } | complete)
+            if $res.exit_code == 0 and ($sd_arch | path exists) {
+                mv -f $sd_arch ($dst_dir | path join "systemd-user.7z")
+            } else {
+                print $"Warning archiving systemd/user \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+            }
+        } catch { |err|
+            print $"Warning archiving systemd/user: ($err.msg)"
+        }
+    }
+}
+
+# Helper to extract <src_dir>/systemd-user.7z into <dst_dir>/systemd/user preserving symlinks
+def _restore-systemd-user [src_dir: string, dst_dir: string] {
+    let sd_arch = ($src_dir | path join "systemd-user.7z")
+    if ($sd_arch | path exists) {
+        let sd_dst = ($dst_dir | path join "systemd" "user")
+        mkdir $sd_dst
+        try {
+            do { ^7z x -snl $sd_arch $"-o($sd_dst)" -y } | complete
+        } catch { |err|
+            print $"Warning extracting systemd-user.7z: ($err.msg)"
+        }
+    }
+}
+
+# Return greeter.toml content with [user].default updated to $active_user (leaving [session].default untouched)
+def _adapt-greeter-user [greeter_src: string, active_user: string] {
+    let content = (open --raw $greeter_src)
+    if ($active_user | is-empty) {
+        return $content
+    }
+    $content | str replace -r '(?m)(\[user\]\r?\n\s*default\s*=\s*")[^"]+(")' ('${1}' + $active_user + '${2}')
+}
+
+# Run curated app backup suite with fault isolation
+def _run-app-backup-suite [target_os: string] {
+    let steps = [
+        { app: "agy", fn: { agy backup --os $target_os } }
+        { app: "opn", fn: { opn backup --os $target_os } }
+        { app: "subl", fn: { subl backup --os $target_os } }
+        { app: "nchat", fn: { nchat backup --os $target_os } }
+        { app: "libreoff", fn: { libreoff backup --os $target_os } }
+        { app: "yt-x", fn: { yt-x backup --os $target_os } }
+        { app: "yt-dlp", fn: { yt-dlp backup --os $target_os } }
+        { app: "cliamp", fn: { cliamp-backup } }
+        { app: "ttt", fn: { ttt-backup --os $target_os } }
+        { app: "cmdg", fn: { cmdg backup --os $target_os } }
+        { app: "vivaldi", fn: { vivaldi-backup --os $target_os } }
+        { app: "zoxide", fn: { zoxide backup --os $target_os } }
+        { app: "history", fn: { history backup } }
+    ]
+    let all_steps = if $target_os == "ubuntu" {
+        $steps | append { app: "guake", fn: { guake backup --os $target_os } }
+    } else {
+        $steps
+    }
+    let summary = ($all_steps | each { |s|
+        try {
+            do $s.fn
+            { app: $s.app, status: "ok", detail: "backed up" }
+        } catch { |err|
+            { app: $s.app, status: "failed", detail: ($err.msg? | default "error") }
+        }
+    })
+    print (echo-g "=== App Backup Summary ===")
+    print $summary
+}
+
+# Run curated app restore suite with fault isolation
+def _run-app-restore-suite [target_os: string] {
+    let steps = [
+        { app: "agy", fn: { agy restore --os $target_os } }
+        { app: "opn", fn: { opn restore --os $target_os } }
+        { app: "subl", fn: { subl restore --os $target_os } }
+        { app: "nchat", fn: { nchat restore --os $target_os } }
+        { app: "libreoff", fn: { libreoff restore --os $target_os } }
+        { app: "yt-x", fn: { yt-x restore --os $target_os } }
+        { app: "yt-dlp", fn: { yt-dlp restore --os $target_os } }
+        { app: "cliamp", fn: { cliamp-restore --os $target_os } }
+        { app: "ttt", fn: { ttt-restore --os $target_os } }
+        { app: "cmdg", fn: { cmdg restore --os $target_os } }
+        { app: "vivaldi", fn: { vivaldi-restore --os $target_os } }
+        { app: "zoxide", fn: { zoxide restore --os $target_os } }
+        { app: "history", fn: { history restore } }
+    ]
+    let all_steps = if $target_os == "ubuntu" {
+        $steps | append { app: "guake", fn: { guake restore --os $target_os } }
+    } else {
+        $steps
+    }
+    let summary = ($all_steps | each { |s|
+        try {
+            do $s.fn
+            { app: $s.app, status: "ok", detail: "restored" }
+        } catch { |err|
+            { app: $s.app, status: "failed", detail: ($err.msg? | default "error") }
+        }
+    })
+    print (echo-g "=== App Restore Summary ===")
+    print $summary
+}
+
+# Internal helper for modular and testable OS/desktop & Hyprland backup
 export def perform-hyprland-backup [
     --source-dir: string = ""
     --target-dir: string = ""
+    --os: string = ""
+    --with-apps
+    --linux-backup-dir: string = ""
+    --omarchy-share-dir: string = ""
+    --greeter-dir: string = ""
+    --home-dir: string = ""
+    --skip-system
     --dry-run
 ] {
-    let cachyos = is-cachyos
-    let src_dir = if ($source_dir | is-empty) { ($env.HOME | path join ".config") } else { $source_dir }
-    let linux_backup = (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
+    let target_os = (resolve-backup-os $os)
+    let cachyos = ($target_os == "cachyos")
+    let sandboxed = (
+        ($source_dir | is-not-empty)
+        or ($target_dir | is-not-empty)
+        or ($linux_backup_dir | is-not-empty)
+        or ($omarchy_share_dir | is-not-empty)
+        or ($greeter_dir | is-not-empty)
+        or ($home_dir | is-not-empty)
+    )
+    let eff_home = if ($home_dir | is-not-empty) { $home_dir | path expand } else { $env.HOME }
+    let src_dir = if ($source_dir | is-not-empty) { $source_dir } else { ($eff_home | path join ".config") }
+    let linux_backup = if ($linux_backup_dir | is-not-empty) {
+        $linux_backup_dir | path expand
+    } else {
+        (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
+    }
     let dst_dir = if ($target_dir | is-empty) {
         if $cachyos {
             $linux_backup | path join "cachyos-omarchy-hyperland"
         } else {
-            $linux_backup | path join "hyprland"
+            $linux_backup | path join "ubuntu-desktop"
         }
     } else {
         $target_dir
     }
 
     if $dry_run {
-        print (echo-g $"[DRY-RUN] Would backup Hyprland configurations from ($src_dir) to ($dst_dir)")
+        print (echo-g $"[DRY-RUN] Would backup ($target_os) configurations from ($src_dir) to ($dst_dir)")
         if $cachyos {
-            print "  Directories: hypr, omarchy, fontconfig, wallust, eww, wlogout, waybar, swaync, rofi, walker, mako, gtk-3.0, gtk-4.0, qt6ct, qt5ct, environment.d, ghostty, xkb, voxtype, zathura"
+            print "  Directories: hypr, omarchy, fontconfig, wallust, eww, wlogout, waybar, swaync, rofi, walker, mako, gtk-3.0, gtk-4.0, qt6ct, qt5ct, environment.d, ghostty, xkb, voxtype, zathura, zed, systemd/user"
+            print "  Omarchy share overlay: omarchy-share-overlay.7z (excluding .git, themes, *.bak)"
+            print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
             print "  Standalone files: .gtkrc-2.0, mimeapps.list, xdg-terminals.list, screensaver.txt, sync-bar-theming.sh, hypridle.conf, voxtype_config.toml, auto-power-profile, greeter.toml, sync.toml"
             if (($src_dir | path join "hyprmoncfg") | path exists) {
                 let hostname = (sys host | get hostname)
                 print $"  Machine-specific: hyprmoncfg/($hostname).7z - display profiles stored host-keyed"
             }
         } else {
-            print "  Directories: waybar, hypr, wlogout, swaync, rofi, wallust"
+            print "  Desktop dirs (ubuntu-desktop/): gtk-3.0, gtk-4.0, fontconfig, zathura, ghostty, environment.d, systemd/user, plus optional hypr, waybar, wlogout, swaync, rofi, wallust"
+            print "  Standalone & themes: .gtkrc-2.0, mimeapps.list, ~/.themes -> themes-user.7z"
+            print "  GNOME settings: gnome-extensions (extensions/24.04/), gnome3-keybind-backup/ (keybindings.dconf, custom-keys.dconf, custom-values.dconf)"
+        }
+        if $with_apps {
+            let app_list = if $cachyos {
+                "agy, opn, subl, nchat, libreoff, yt-x, yt-dlp, cliamp, ttt, cmdg, vivaldi, zoxide, history"
+            } else {
+                "agy, opn, subl, nchat, libreoff, yt-x, yt-dlp, cliamp, ttt, cmdg, vivaldi, zoxide, history, guake"
+            }
+            print $"  App backups (--with-apps): ($app_list)"
         }
         return
     }
@@ -538,195 +690,384 @@ export def perform-hyprland-backup [
     mkdir $dst_dir
     let staging_dir = (mktemp -d -t cachy_hypr_backup_XXXXXX)
 
-    if $cachyos {
-        let cachy_dirs = [
-            { dir: "hypr", arch: "hypr" },
-            { dir: "omarchy", arch: "omarchy" },
-            { dir: "fontconfig", arch: "fontconfig" },
-            { dir: "wallust", arch: "wallust" },
-            { dir: "eww", arch: "eww" },
-            { dir: "wlogout", arch: "wlogout" },
-            { dir: "waybar", arch: "waybar" },
-            { dir: "swaync", arch: "swaync" },
-            { dir: "rofi", arch: "rofi" },
-            { dir: "walker", arch: "walker" },
-            { dir: "mako", arch: "mako" },
-            { dir: "gtk-3.0", arch: "gtk-3.0" },
-            { dir: "gtk-4.0", arch: "gtk-4.0" },
-            { dir: "qt6ct", arch: "qt6ct" },
-            { dir: "qt5ct", arch: "qt5ct" },
-            { dir: "environment.d", arch: "environment" },
-            { dir: "ghostty", arch: "ghostty" },
-            { dir: "xkb", arch: "xkb" },
-            { dir: "voxtype", arch: "voxtype" },
-            { dir: "zathura", arch: "zathura" }
-        ]
+    try {
+        if $cachyos {
+            let cachy_dirs = [
+                { dir: "hypr", arch: "hypr" },
+                { dir: "omarchy", arch: "omarchy" },
+                { dir: "fontconfig", arch: "fontconfig" },
+                { dir: "wallust", arch: "wallust" },
+                { dir: "eww", arch: "eww" },
+                { dir: "wlogout", arch: "wlogout" },
+                { dir: "waybar", arch: "waybar" },
+                { dir: "swaync", arch: "swaync" },
+                { dir: "rofi", arch: "rofi" },
+                { dir: "walker", arch: "walker" },
+                { dir: "mako", arch: "mako" },
+                { dir: "gtk-3.0", arch: "gtk-3.0" },
+                { dir: "gtk-4.0", arch: "gtk-4.0" },
+                { dir: "qt6ct", arch: "qt6ct" },
+                { dir: "qt5ct", arch: "qt5ct" },
+                { dir: "environment.d", arch: "environment" },
+                { dir: "ghostty", arch: "ghostty" },
+                { dir: "xkb", arch: "xkb" },
+                { dir: "voxtype", arch: "voxtype" },
+                { dir: "zathura", arch: "zathura" },
+                { dir: "zed", arch: "zed" }
+            ]
 
-        for item in $cachy_dirs {
-            let comp_path = ($src_dir | path join $item.dir)
-            if ($comp_path | path exists) {
-                let arch_file = ($staging_dir | path join $"($item.arch).7z")
+            for item in $cachy_dirs {
+                let comp_path = ($src_dir | path join $item.dir)
+                if ($comp_path | path exists) {
+                    let arch_file = ($staging_dir | path join $"($item.arch).7z")
+                    try {
+                        let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $arch_file $comp_path } | complete)
+                        if $res.exit_code == 0 and ($arch_file | path exists) {
+                            mv -f $arch_file ($dst_dir | path join $"($item.arch).7z")
+                        } else {
+                            print $"Warning archiving ($item.dir) \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+                        }
+                    } catch { |err|
+                        print $"Warning archiving ($item.dir): ($err.msg)"
+                    }
+                }
+            }
+
+            # User systemd units (stored relative to systemd/user, preserving unit symlinks/masks)
+            _archive-systemd-user $src_dir $dst_dir $staging_dir
+
+            # Omarchy share overlay (~/.local/share/omarchy -> omarchy-share-overlay.7z, excluding .git/themes)
+            let share_dir = if ($omarchy_share_dir | is-not-empty) {
+                $omarchy_share_dir | path expand
+            } else if not $sandboxed {
+                ($eff_home | path join ".local" "share" "omarchy")
+            } else {
+                ""
+            }
+            if ($share_dir | is-not-empty) and ($share_dir | path exists) {
+                let overlay_arch = ($staging_dir | path join "omarchy-share-overlay.7z")
                 try {
-                    do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $arch_file $comp_path } | complete
-                    mv -f $arch_file ($dst_dir | path join $"($item.arch).7z")
+                    let res = (do {
+                        cd $share_dir
+                        ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!.git" "-xr!themes" "-xr!*.bak" $overlay_arch "."
+                    } | complete)
+                    if $res.exit_code == 0 and ($overlay_arch | path exists) {
+                        mv -f $overlay_arch ($dst_dir | path join "omarchy-share-overlay.7z")
+                    } else {
+                        print $"Warning archiving omarchy-share-overlay \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+                    }
                 } catch { |err|
-                    print $"Warning archiving ($item.dir): ($err.msg)"
+                    print $"Warning archiving omarchy-share-overlay: ($err.msg)"
+                }
+
+                # Sync live collectors & custom QML panels into linux_backup root (when not sandboxed without --linux-backup-dir)
+                if (not $sandboxed) or ($linux_backup_dir | is-not-empty) {
+                    for collector in $OMARCHY_COLLECTORS {
+                        let c_local = ($share_dir | path join "bin" $collector)
+                        let c_sys = if (not $sandboxed) and (not $skip_system) { ("/usr/share/omarchy/bin" | path join $collector) } else { "" }
+                        let c_src = if ($c_local | path exists) { $c_local } else if ($c_sys | is-not-empty) and ($c_sys | path exists) { $c_sys } else { "" }
+                        if ($c_src | is-not-empty) {
+                            try { cp -f $c_src ($linux_backup | path join $collector) } catch {}
+                        }
+                    }
+
+                    for panel in $OMARCHY_QML_PANELS {
+                        let p_local = ($share_dir | path join $panel.rel)
+                        let p_sys = if (not $sandboxed) and (not $skip_system) { ("/usr/share/omarchy" | path join $panel.rel) } else { "" }
+                        let p_src = if ($p_local | path exists) { $p_local } else if ($p_sys | is-not-empty) and ($p_sys | path exists) { $p_sys } else { "" }
+                        if ($p_src | is-not-empty) {
+                            try { cp -f $p_src ($linux_backup | path join $panel.repo) } catch {}
+                        }
+                    }
+                }
+            }
+
+            # Machine-specific hyprmoncfg display profiles (host-keyed archive)
+            let hmc_src = ($src_dir | path join "hyprmoncfg")
+            if ($hmc_src | path exists) {
+                let hostname = (sys host | get hostname)
+                let hmc_dst_dir = ($dst_dir | path join "hyprmoncfg")
+                mkdir $hmc_dst_dir
+                let arch_file = ($staging_dir | path join $"($hostname).7z")
+                try {
+                    let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on $arch_file $hmc_src } | complete)
+                    if $res.exit_code == 0 and ($arch_file | path exists) {
+                        mv -f $arch_file ($hmc_dst_dir | path join $"($hostname).7z")
+                        print (echo-g $"✓ Backed up hyprmoncfg profiles -> hyprmoncfg/($hostname).7z")
+                    } else {
+                        print $"Warning archiving hyprmoncfg \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+                    }
+                } catch { |err|
+                    print $"Warning archiving hyprmoncfg: ($err.msg)"
+                }
+            }
+
+            # Standalone files
+            let gtkrc_src = if ($source_dir | is-empty) { ($eff_home | path join ".gtkrc-2.0") } else { ($src_dir | path join ".gtkrc-2.0") }
+            if ($gtkrc_src | path exists) {
+                cp -f $gtkrc_src ($dst_dir | path join ".gtkrc-2.0")
+            }
+
+            let mime_src = ($src_dir | path join "mimeapps.list")
+            if ($mime_src | path exists) {
+                cp -f $mime_src ($dst_dir | path join "mimeapps.list")
+            }
+
+            let xdg_src = ($src_dir | path join "xdg-terminals.list")
+            if ($xdg_src | path exists) {
+                cp -f $xdg_src ($dst_dir | path join "xdg-terminals.list")
+            }
+
+            let screensaver_candidates = [
+                ($src_dir | path join "omarchy" "branding" "screensaver.txt"),
+                ($src_dir | path join "omarchy" "screensaver.txt"),
+                ($src_dir | path join "screensaver.txt")
+            ]
+            for c in $screensaver_candidates {
+                if ($c | path exists) {
+                    cp -f $c ($dst_dir | path join "screensaver.txt")
+                    break
+                }
+            }
+
+            let sync_bar_candidates = [
+                ($src_dir | path join "omarchy" "hooks" "theme-set.d" "sync-bar-theming.sh"),
+                ($src_dir | path join "sync-bar-theming.sh")
+            ]
+            for c in $sync_bar_candidates {
+                if ($c | path exists) {
+                    cp -f $c ($dst_dir | path join "sync-bar-theming.sh")
+                    break
+                }
+            }
+
+            let hypridle_candidates = [
+                ($src_dir | path join "hypr" "hypridle.conf"),
+                ($src_dir | path join "hypridle.conf")
+            ]
+            for c in $hypridle_candidates {
+                if ($c | path exists) {
+                    cp -f $c ($dst_dir | path join "hypridle.conf")
+                    break
+                }
+            }
+
+            let voxtype_candidates = [
+                ($src_dir | path join "voxtype" "config.toml"),
+                ($src_dir | path join "voxtype_config.toml")
+            ]
+            for c in $voxtype_candidates {
+                if ($c | path exists) {
+                    cp -f $c ($dst_dir | path join "voxtype_config.toml")
+                    break
+                }
+            }
+
+            # System files (auto-power-profile & Noctalia greeter / greetd fallback)
+            if (not $sandboxed) and (not $skip_system) {
+                if ("/usr/local/bin/auto-power-profile" | path exists) {
+                    try { cp -f "/usr/local/bin/auto-power-profile" ($dst_dir | path join "auto-power-profile") } catch {}
+                }
+            }
+            let g_dir = if ($greeter_dir | is-not-empty) {
+                $greeter_dir | path expand
+            } else if (not $sandboxed) and (not $skip_system) {
+                if ("/var/lib/noctalia-greeter" | path exists) { "/var/lib/noctalia-greeter" } else { "/etc/greetd" }
+            } else {
+                ""
+            }
+            if ($g_dir | is-not-empty) and ($g_dir | path exists) {
+                for g_cand in [($g_dir | path join "greeter.toml") ($g_dir | path join "hyprland.toml")] {
+                    if ($g_cand | path exists) {
+                        try { cp -f $g_cand ($dst_dir | path join "greeter.toml") } catch {}
+                        break
+                    }
+                }
+                let sync_cand = ($g_dir | path join "sync.toml")
+                if ($sync_cand | path exists) {
+                    try { cp -f $sync_cand ($dst_dir | path join "sync.toml") } catch {}
+                }
+            }
+        } else {
+            let ubu_dirs = [
+                { dir: "gtk-3.0", arch: "gtk-3.0" },
+                { dir: "gtk-4.0", arch: "gtk-4.0" },
+                { dir: "fontconfig", arch: "fontconfig" },
+                { dir: "zathura", arch: "zathura" },
+                { dir: "ghostty", arch: "ghostty" },
+                { dir: "environment.d", arch: "environment" },
+                { dir: "waybar", arch: "waybar" },
+                { dir: "hypr", arch: "hypr" },
+                { dir: "wlogout", arch: "wlogout" },
+                { dir: "swaync", arch: "swaync" },
+                { dir: "rofi", arch: "rofi" },
+                { dir: "wallust", arch: "wallust" }
+            ]
+            for item in $ubu_dirs {
+                let comp_path = ($src_dir | path join $item.dir)
+                if ($comp_path | path exists) {
+                    let arch_file = ($staging_dir | path join $"($item.arch).7z")
+                    try {
+                        let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $arch_file $comp_path } | complete)
+                        if $res.exit_code == 0 and ($arch_file | path exists) {
+                            mv -f $arch_file ($dst_dir | path join $"($item.arch).7z")
+                        } else {
+                            print $"Warning archiving ($item.dir) \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+                        }
+                    } catch { |err|
+                        print $"Warning archiving ($item.dir): ($err.msg)"
+                    }
+                }
+            }
+
+            _archive-systemd-user $src_dir $dst_dir $staging_dir
+
+            # Standalone Ubuntu desktop files
+            let gtkrc_src = if (($eff_home | path join ".gtkrc-2.0") | path exists) {
+                ($eff_home | path join ".gtkrc-2.0")
+            } else {
+                ($src_dir | path join ".gtkrc-2.0")
+            }
+            if ($gtkrc_src | path exists) {
+                cp -f $gtkrc_src ($dst_dir | path join ".gtkrc-2.0")
+            }
+
+            let mime_src = ($src_dir | path join "mimeapps.list")
+            if ($mime_src | path exists) {
+                cp -f $mime_src ($dst_dir | path join "mimeapps.list")
+            }
+
+            let themes_src = ($eff_home | path join ".themes")
+            if ($themes_src | path exists) {
+                let th_arch = ($staging_dir | path join "themes-user.7z")
+                try {
+                    let res = (do {
+                        cd $themes_src
+                        ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $th_arch "."
+                    } | complete)
+                    if $res.exit_code == 0 and ($th_arch | path exists) {
+                        mv -f $th_arch ($dst_dir | path join "themes-user.7z")
+                    } else {
+                        print $"Warning archiving ~/.themes \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+                    }
+                } catch { |err|
+                    print $"Warning archiving ~/.themes: ($err.msg)"
+                }
+            }
+
+            if (not $sandboxed) and (not $skip_system) {
+                if (which dconf | is-not-empty) {
+                    try { gnome-extensions backup --os ubuntu } catch {}
+                    let kb_dir = ($linux_backup | path join "gnome3-keybind-backup")
+                    mkdir $kb_dir
+                    try { ^dconf dump /org/gnome/desktop/wm/keybindings/ | save -f ($kb_dir | path join "keybindings.dconf") } catch {}
+                    try { ^dconf dump /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/ | save -f ($kb_dir | path join "custom-values.dconf") } catch {}
+                    try { ^dconf read /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings | save -f ($kb_dir | path join "custom-keys.dconf") } catch {}
                 }
             }
         }
-
-        # Machine-specific hyprmoncfg display profiles (host-keyed archive)
-        let hmc_src = ($src_dir | path join "hyprmoncfg")
-        if ($hmc_src | path exists) {
-            let hostname = (sys host | get hostname)
-            let hmc_dst_dir = ($dst_dir | path join "hyprmoncfg")
-            mkdir $hmc_dst_dir
-            let arch_file = ($staging_dir | path join $"($hostname).7z")
-            try {
-                do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on $arch_file $hmc_src } | complete
-                mv -f $arch_file ($hmc_dst_dir | path join $"($hostname).7z")
-                print (echo-g $"✓ Backed up hyprmoncfg profiles -> hyprmoncfg/($hostname).7z")
-            } catch { |err|
-                print $"Warning archiving hyprmoncfg: ($err.msg)"
-            }
-        }
-
-        # Standalone files
-        let gtkrc_src = if ($source_dir | is-empty) { ($env.HOME | path join ".gtkrc-2.0") } else { ($src_dir | path join ".gtkrc-2.0") }
-        if ($gtkrc_src | path exists) {
-            cp -f $gtkrc_src ($dst_dir | path join ".gtkrc-2.0")
-        }
-
-        let mime_src = ($src_dir | path join "mimeapps.list")
-        if ($mime_src | path exists) {
-            cp -f $mime_src ($dst_dir | path join "mimeapps.list")
-        }
-
-        let xdg_src = ($src_dir | path join "xdg-terminals.list")
-        if ($xdg_src | path exists) {
-            cp -f $xdg_src ($dst_dir | path join "xdg-terminals.list")
-        }
-
-        let screensaver_candidates = [
-            ($src_dir | path join "omarchy" "screensaver.txt"),
-            ($src_dir | path join "screensaver.txt")
-        ]
-        for c in $screensaver_candidates {
-            if ($c | path exists) {
-                cp -f $c ($dst_dir | path join "screensaver.txt")
-                break
-            }
-        }
-
-        let sync_bar_candidates = [
-            ($src_dir | path join "omarchy" "hooks" "theme-set.d" "sync-bar-theming.sh"),
-            ($src_dir | path join "sync-bar-theming.sh")
-        ]
-        for c in $sync_bar_candidates {
-            if ($c | path exists) {
-                cp -f $c ($dst_dir | path join "sync-bar-theming.sh")
-                break
-            }
-        }
-
-        let hypridle_candidates = [
-            ($src_dir | path join "hypr" "hypridle.conf"),
-            ($src_dir | path join "hypridle.conf")
-        ]
-        for c in $hypridle_candidates {
-            if ($c | path exists) {
-                cp -f $c ($dst_dir | path join "hypridle.conf")
-                break
-            }
-        }
-
-        let voxtype_candidates = [
-            ($src_dir | path join "voxtype" "config.toml"),
-            ($src_dir | path join "voxtype_config.toml")
-        ]
-        for c in $voxtype_candidates {
-            if ($c | path exists) {
-                cp -f $c ($dst_dir | path join "voxtype_config.toml")
-                break
-            }
-        }
-
-        # System files (if present and readable)
-        if ("/usr/local/bin/auto-power-profile" | path exists) {
-            try { cp -f "/usr/local/bin/auto-power-profile" ($dst_dir | path join "auto-power-profile") } catch {}
-        }
-        if ("/etc/greetd/hyprland.toml" | path exists) {
-            try { cp -f "/etc/greetd/hyprland.toml" ($dst_dir | path join "greeter.toml") } catch {}
-        } else if ("/etc/greetd/greeter.toml" | path exists) {
-            try { cp -f "/etc/greetd/greeter.toml" ($dst_dir | path join "greeter.toml") } catch {}
-        }
-        if ("/etc/greetd/sync.toml" | path exists) {
-            try { cp -f "/etc/greetd/sync.toml" ($dst_dir | path join "sync.toml") } catch {}
-        }
-    } else {
-        let ubu_dirs = ["waybar", "hypr", "wlogout", "swaync", "rofi", "wallust"]
-        for dir_name in $ubu_dirs {
-            let comp_path = ($src_dir | path join $dir_name)
-            if ($comp_path | path exists) {
-                let arch_file = ($staging_dir | path join $"($dir_name).7z")
-                try {
-                    do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on $arch_file $comp_path } | complete
-                    mv -f $arch_file ($dst_dir | path join $"($dir_name).7z")
-                } catch { |err|
-                    print $"Warning archiving ($dir_name): ($err.msg)"
-                }
-            }
-        }
+    } finally {
+        try { rm -rf $staging_dir } catch {}
     }
 
-    try { rm -rf $staging_dir } catch {}
+    if $with_apps and (not $sandboxed) {
+        _run-app-backup-suite $target_os
+    }
 }
 
-# Internal helper for modular and testable Hyprland restore
+# Internal helper for modular and testable OS/desktop & Hyprland restore
 export def perform-hyprland-restore [
     --source-dir: string = ""
     --target-dir: string = ""
+    --os: string = ""
+    --with-apps
+    --linux-backup-dir: string = ""
+    --omarchy-share-dir: string = ""
+    --greeter-dir: string = ""
+    --home-dir: string = ""
+    --skip-system
     --dry-run
 ] {
-    let cachyos = is-cachyos
-    let linux_backup = (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
+    let target_os = (resolve-backup-os $os)
+    let cachyos = ($target_os == "cachyos")
+    let sandboxed = (
+        ($source_dir | is-not-empty)
+        or ($target_dir | is-not-empty)
+        or ($linux_backup_dir | is-not-empty)
+        or ($omarchy_share_dir | is-not-empty)
+        or ($greeter_dir | is-not-empty)
+        or ($home_dir | is-not-empty)
+    )
+    let eff_home = if ($home_dir | is-not-empty) { $home_dir | path expand } else { $env.HOME }
+    let linux_backup = if ($linux_backup_dir | is-not-empty) {
+        $linux_backup_dir | path expand
+    } else {
+        (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
+    }
     let src_dir = if ($source_dir | is-empty) {
         if $cachyos {
             $linux_backup | path join "cachyos-omarchy-hyperland"
         } else {
-            $linux_backup | path join "hyprland"
+            let ubu_src = ($linux_backup | path join "ubuntu-desktop")
+            let leg_src = ($linux_backup | path join "hyprland")
+            if ($ubu_src | path exists) { $ubu_src } else if ($leg_src | path exists) { $leg_src } else { $ubu_src }
         }
     } else {
         $source_dir
     }
-    let dst_dir = if ($target_dir | is-empty) { ($env.HOME | path join ".config") } else { $target_dir }
-
-    if not ($src_dir | path exists) {
-        error make { msg: $"Backup folder ($src_dir) does not exist." }
-    }
+    let dst_dir = if ($target_dir | is-empty) { ($eff_home | path join ".config") } else { $target_dir }
 
     if $dry_run {
-        print (echo-g $"[DRY-RUN] Would restore Hyprland configurations from ($src_dir) to ($dst_dir)")
-        let archives = (glob ($src_dir | path join "*.7z"))
-        print $"  Found ($archives | length) archives in ($src_dir)"
-        let hmc_hostname = (sys host | get hostname)
-        let hmc_arch = ($src_dir | path join "hyprmoncfg" $"($hmc_hostname).7z")
-        let hmc_state = if ($hmc_arch | path exists) { "present" } else { "absent" }
-        print $"  Machine-specific archive: hyprmoncfg/($hmc_hostname).7z - ($hmc_state)"
+        print (echo-g $"[DRY-RUN] Would restore ($target_os) configurations from ($src_dir) to ($dst_dir)")
+        let archives = if ($src_dir | path exists) { glob ($src_dir | path join "*.7z") } else { [] }
+        let src_note = if ($src_dir | path exists) { "" } else { " \(not yet created\)" }
+        print $"  Found ($archives | length) archives in ($src_dir)($src_note)"
+        if $cachyos {
+            print "  Omarchy share overlay: omarchy-share-overlay.7z -> ~/.local/share/omarchy (excluded from ~/.config)"
+            print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
+            print "  Greeter: /var/lib/noctalia-greeter/{greeter,sync}.toml (or /etc/greetd fallback)"
+            let hmc_hostname = (sys host | get hostname)
+            let hmc_arch = ($src_dir | path join "hyprmoncfg" $"($hmc_hostname).7z")
+            let hmc_state = if ($hmc_arch | path exists) { "present" } else { "absent" }
+            print $"  Machine-specific archive: hyprmoncfg/($hmc_hostname).7z - ($hmc_state)"
+        } else {
+            print "  Ubuntu desktop: themes-user.7z -> ~/.themes, gnome-extensions (extensions/24.04/), gnome3-keybind-backup/"
+        }
+        if $with_apps {
+            let app_list = if $cachyos {
+                "agy, opn, subl, nchat, libreoff, yt-x, yt-dlp, cliamp, ttt, cmdg, vivaldi, zoxide, history"
+            } else {
+                "agy, opn, subl, nchat, libreoff, yt-x, yt-dlp, cliamp, ttt, cmdg, vivaldi, zoxide, history, guake"
+            }
+            print $"  App restores (--with-apps): ($app_list)"
+        }
         return
+    }
+
+    if not ($src_dir | path exists) {
+        if $cachyos or ($source_dir | is-not-empty) {
+            error make { msg: $"Backup folder ($src_dir) does not exist." }
+        }
     }
 
     mkdir $dst_dir
 
-    for archive in (glob ($src_dir | path join "*.7z")) {
-        try {
-            do { ^7z x -snl $archive $"-o($dst_dir)" -y } | complete
-        } catch { |err|
-            print $"Warning extracting ($archive): ($err.msg)"
+    if ($src_dir | path exists) {
+        for archive in (glob ($src_dir | path join "*.7z")) {
+            let base = ($archive | path basename)
+            if $base in $NON_CONFIG_ARCHIVES { continue }
+            try {
+                do { ^7z x -snl $archive $"-o($dst_dir)" -y } | complete
+            } catch { |err|
+                print $"Warning extracting ($archive): ($err.msg)"
+            }
         }
     }
 
-    # Machine-specific hyprmoncfg display profiles (host-keyed restore; CachyOS only)
+    # Restore systemd/user units cleanly into <dst_dir>/systemd/user
+    _restore-systemd-user $src_dir $dst_dir
+
+    # Machine-specific hyprmoncfg display profiles & Omarchy assets (CachyOS)
     if $cachyos {
         let hmc_restore_hostname = (sys host | get hostname)
         let hmc_restore_arch = ($src_dir | path join "hyprmoncfg" $"($hmc_restore_hostname).7z")
@@ -740,13 +1081,91 @@ export def perform-hyprland-restore [
         } else {
             print (echo-y $"Notice: no machine-specific hyprmoncfg archive for ($hmc_restore_hostname) - skipping")
         }
+
+        let share_dir = if ($omarchy_share_dir | is-not-empty) {
+            $omarchy_share_dir | path expand
+        } else if not $sandboxed {
+            ($eff_home | path join ".local" "share" "omarchy")
+        } else {
+            ""
+        }
+        if ($share_dir | is-not-empty) {
+            let overlay_arch = ($src_dir | path join "omarchy-share-overlay.7z")
+            if ($overlay_arch | path exists) {
+                mkdir $share_dir
+                try {
+                    do { ^7z x -snl $overlay_arch $"-o($share_dir)" -y } | complete
+                } catch { |err|
+                    print $"Warning extracting omarchy-share-overlay.7z: ($err.msg)"
+                }
+                for bin_item in (glob ($share_dir | path join "bin" "*")) {
+                    if (($bin_item | path type) == "file") {
+                        try { chmod +x $bin_item } catch {}
+                    }
+                }
+            }
+
+            if (not $sandboxed) or ($linux_backup_dir | is-not-empty) {
+                for collector in $OMARCHY_COLLECTORS {
+                    let c_repo = ($linux_backup | path join $collector)
+                    if ($c_repo | path exists) {
+                        let c_local_dir = ($share_dir | path join "bin")
+                        mkdir $c_local_dir
+                        let c_local = ($c_local_dir | path join $collector)
+                        try {
+                            cp -f $c_repo $c_local
+                            chmod 755 $c_local
+                        } catch {}
+                        if (not $sandboxed) and (not $skip_system) {
+                            let sys_share = "/usr/share/omarchy"
+                            if ($sys_share | path exists) {
+                                let same_share = (try { (($sys_share | path expand) == ($share_dir | path expand)) } catch { false })
+                                if not $same_share {
+                                    let c_sys = ($sys_share | path join "bin" $collector)
+                                    try {
+                                        sudo mkdir -p ($c_sys | path dirname)
+                                        sudo cp -f $c_repo $c_sys
+                                        sudo chmod 755 $c_sys
+                                    } catch {}
+                                }
+                            }
+                            try {
+                                do { ^sudo ln -sfn $c_local ("/usr/local/bin" | path join $collector) } | complete
+                            } catch {}
+                        }
+                    }
+                }
+
+                for panel in $OMARCHY_QML_PANELS {
+                    let p_repo = ($linux_backup | path join $panel.repo)
+                    if ($p_repo | path exists) {
+                        let p_local = ($share_dir | path join $panel.rel)
+                        mkdir ($p_local | path dirname)
+                        try { cp -f $p_repo $p_local } catch {}
+                        if (not $sandboxed) and (not $skip_system) {
+                            let sys_share = "/usr/share/omarchy"
+                            if ($sys_share | path exists) {
+                                let same_share = (try { (($sys_share | path expand) == ($share_dir | path expand)) } catch { false })
+                                if not $same_share {
+                                    let p_sys = ($sys_share | path join $panel.rel)
+                                    try {
+                                        sudo mkdir -p ($p_sys | path dirname)
+                                        sudo cp -f $p_repo $p_sys
+                                    } catch {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     # Restore standalone files
     let gtkrc_b = ($src_dir | path join ".gtkrc-2.0")
     if ($gtkrc_b | path exists) {
         if ($target_dir | is-empty) {
-            try { cp -f $gtkrc_b ($env.HOME | path join ".gtkrc-2.0") } catch {}
+            try { cp -f $gtkrc_b ($eff_home | path join ".gtkrc-2.0") } catch {}
         } else {
             try { cp -f $gtkrc_b ($dst_dir | path join ".gtkrc-2.0") } catch {}
         }
@@ -765,8 +1184,10 @@ export def perform-hyprland-restore [
     let screensaver = ($src_dir | path join "screensaver.txt")
     if ($screensaver | path exists) {
         let omarchy_dest = ($dst_dir | path join "omarchy")
-        mkdir $omarchy_dest
+        let branding_dest = ($omarchy_dest | path join "branding")
+        mkdir $omarchy_dest $branding_dest
         try { cp -f $screensaver ($omarchy_dest | path join "screensaver.txt") } catch {}
+        try { cp -f $screensaver ($branding_dest | path join "screensaver.txt") } catch {}
         if ($target_dir | is-not-empty) {
             try { cp -f $screensaver ($dst_dir | path join "screensaver.txt") } catch {}
         }
@@ -797,8 +1218,24 @@ export def perform-hyprland-restore [
         try { cp -f $voxtype_cfg ($voxtype_dest | path join "config.toml") } catch {}
     }
 
-    # Restore system files if running system-wide
-    if ($target_dir | is-empty) {
+    # Restore Noctalia greeter (or sandbox --greeter-dir) and system files
+    let active_user = if ($home_dir | is-not-empty) {
+        ($eff_home | path basename)
+    } else {
+        ($env.USER? | default (try { ^whoami | str trim } catch { "" }))
+    }
+    if ($greeter_dir | is-not-empty) {
+        let g_dst = ($greeter_dir | path expand)
+        mkdir $g_dst
+        let greeter = ($src_dir | path join "greeter.toml")
+        if ($greeter | path exists) {
+            try { _adapt-greeter-user $greeter $active_user | save -f ($g_dst | path join "greeter.toml") } catch {}
+        }
+        let sync_toml = ($src_dir | path join "sync.toml")
+        if ($sync_toml | path exists) {
+            try { cp -f $sync_toml ($g_dst | path join "sync.toml") } catch {}
+        }
+    } else if $cachyos and (not $sandboxed) and (not $skip_system) {
         let auto_power = ($src_dir | path join "auto-power-profile")
         if ($auto_power | path exists) {
             try {
@@ -810,20 +1247,94 @@ export def perform-hyprland-restore [
         }
 
         let greeter = ($src_dir | path join "greeter.toml")
-        if ($greeter | path exists) and ("/etc/greetd" | path exists) {
+        let sync_toml = ($src_dir | path join "sync.toml")
+        if ("/var/lib/noctalia-greeter" | path exists) {
+            if ($greeter | path exists) {
+                let tmp_g = (mktemp -t noctalia_greeter_XXXXXX)
+                try {
+                    _adapt-greeter-user $greeter $active_user | save -f $tmp_g
+                    sudo install -m 644 $tmp_g /var/lib/noctalia-greeter/greeter.toml
+                } catch {
+                    print (echo-y "Notice: /var/lib/noctalia-greeter/greeter.toml could not be restored automatically without sudo.")
+                } finally {
+                    if ($tmp_g | path exists) { rm -f $tmp_g }
+                }
+            }
+            if ($sync_toml | path exists) {
+                try { sudo cp -f $sync_toml /var/lib/noctalia-greeter/sync.toml } catch {
+                    print (echo-y "Notice: /var/lib/noctalia-greeter/sync.toml could not be restored automatically without sudo.")
+                }
+            }
             try {
-                sudo cp -f $greeter /etc/greetd/hyprland.toml
-            } catch {
-                print (echo-y "Notice: /etc/greetd/hyprland.toml could not be restored automatically without sudo.")
+                if ((do { ^systemctl is-active --quiet noctalia-greeter.service } | complete).exit_code == 0) {
+                    do { ^sudo systemctl reload noctalia-greeter.service } | complete
+                }
+            } catch {}
+        } else if ("/etc/greetd" | path exists) {
+            if ($greeter | path exists) {
+                let tmp_g = (mktemp -t noctalia_greeter_XXXXXX)
+                try {
+                    _adapt-greeter-user $greeter $active_user | save -f $tmp_g
+                    sudo install -m 644 $tmp_g /etc/greetd/hyprland.toml
+                } catch {
+                    print (echo-y "Notice: /etc/greetd/hyprland.toml could not be restored automatically without sudo.")
+                } finally {
+                    if ($tmp_g | path exists) { rm -f $tmp_g }
+                }
+            }
+            if ($sync_toml | path exists) {
+                try { sudo cp -f $sync_toml /etc/greetd/sync.toml } catch {
+                    print (echo-y "Notice: /etc/greetd/sync.toml could not be restored automatically without sudo.")
+                }
             }
         }
+    }
 
-        let sync_toml = ($src_dir | path join "sync.toml")
-        if ($sync_toml | path exists) and ("/etc/greetd" | path exists) {
-            try {
-                sudo cp -f $sync_toml /etc/greetd/sync.toml
-            } catch {
-                print (echo-y "Notice: /etc/greetd/sync.toml could not be restored automatically without sudo.")
+    # Parameterize legacy home path in extracted CachyOS configs
+    if $cachyos and ((not $sandboxed) or ($home_dir | is-not-empty)) {
+        let legacy_home = ("/home" | path join "kira")
+        if $eff_home != $legacy_home {
+            for cfg in [
+                ($dst_dir | path join "qt5ct" "qt5ct.conf")
+                ($dst_dir | path join "qt6ct" "qt6ct.conf")
+                ($dst_dir | path join "gtk-3.0" "bookmarks")
+                ($dst_dir | path join "wallust" "wallust.toml")
+            ] {
+                if ($cfg | path exists) {
+                    try {
+                        let content = (open --raw $cfg)
+                        let updated = ($content | str replace --all $legacy_home $eff_home)
+                        if $updated != $content { $updated | save -f $cfg }
+                    } catch {}
+                }
+            }
+        }
+    }
+
+    # Rewrite kira.* user plugin IDs if running under a different username
+    if $cachyos and (not $sandboxed) and (not $skip_system) {
+        let active_user = (try { $env.USER } catch { "kira" })
+        if $active_user != "kira" {
+            for plug in ["notifications" "habitica" "cloud" "sysinfo" "power" "agents" "torrents"] {
+                let kira_plug = ($dst_dir | path join "omarchy" "plugins" $"kira.($plug)")
+                let user_plug = ($dst_dir | path join "omarchy" "plugins" $"($active_user).($plug)")
+                if ($kira_plug | path exists) and not ($user_plug | path exists) {
+                    try { cp -r $kira_plug $user_plug } catch {}
+                    let mf = ($user_plug | path join "manifest.json")
+                    if ($mf | path exists) {
+                        try {
+                            open $mf | upsert id $"($active_user).($plug)" | save -f $mf
+                        } catch {}
+                    }
+                }
+            }
+            let sj = ($dst_dir | path join "omarchy" "shell.json")
+            if ($sj | path exists) {
+                try {
+                    let raw_sj = (open --raw $sj)
+                    let replaced_sj = ($raw_sj | str replace --all "kira." $"($active_user).")
+                    if $replaced_sj != $raw_sj { $replaced_sj | save -f $sj }
+                } catch {}
             }
         }
     }
@@ -841,25 +1352,80 @@ export def perform-hyprland-restore [
     for plugin_script in (glob ($dst_dir | path join "omarchy" "plugins" "*" "scripts" "*")) {
         try { chmod +x $plugin_script } catch {}
     }
+
+    # Ubuntu themes & GNOME settings restore
+    if (not $cachyos) {
+        let themes_arch = ($src_dir | path join "themes-user.7z")
+        if ($themes_arch | path exists) {
+            let themes_dst = ($eff_home | path join ".themes")
+            mkdir $themes_dst
+            try {
+                do { ^7z x -snl $themes_arch $"-o($themes_dst)" -y } | complete
+            } catch { |err|
+                print $"Warning extracting themes-user.7z: ($err.msg)"
+            }
+        }
+
+        if (not $sandboxed) and (not $skip_system) and (which dconf | is-not-empty) {
+            try { gnome-extensions restore --os ubuntu } catch {}
+            let kb_dir = ($linux_backup | path join "gnome3-keybind-backup")
+            let kb_file = ($kb_dir | path join "keybindings.dconf")
+            if ($kb_file | path exists) {
+                try { open --raw $kb_file | ^dconf load /org/gnome/desktop/wm/keybindings/ } catch {}
+            }
+            let cv_file = ($kb_dir | path join "custom-values.dconf")
+            if ($cv_file | path exists) {
+                try { open --raw $cv_file | ^dconf load /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/ } catch {}
+            }
+            let ck_file = ($kb_dir | path join "custom-keys.dconf")
+            if ($ck_file | path exists) {
+                try { ^dconf write /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings (open --raw $ck_file | str trim) } catch {}
+            }
+        }
+    }
+
+    # Live-only service & widget refreshes
+    if $cachyos and (not $sandboxed) and (not $skip_system) {
+        try { do { ^systemctl --user daemon-reload } | complete } catch {}
+        if (which hyprmoncfg | is-not-empty) {
+            try { do { ^hyprmoncfg manage } | complete } catch {}
+        }
+        if (which omarchy-agent-usage-update | is-not-empty) {
+            for agent_id in ["agy" "opencode"] {
+                try { do { ^omarchy-agent-usage-update --force $agent_id } | complete } catch {}
+            }
+        }
+    }
+
+    if $with_apps and (not $sandboxed) {
+        _run-app-restore-suite $target_os
+    }
 }
 
-#backup hyprland configs
+#backup OS/desktop and Hyprland configs
 @category backup
-@search-terms hyprland backup
+@search-terms hyprland omarchy ubuntu os backup
 export def "hyprlnd backup" [
-    --dry-run     # Preview actions without modifying filesystem
+    --dry-run            # Preview actions without modifying filesystem
+    --os: string = ""    # Target OS override (cachyos|ubuntu; auto-detected when omitted)
+    --with-apps          # Also run individual app backups after OS/desktop configs
 ] {
-    perform-hyprland-backup --dry-run=$dry_run
+    perform-hyprland-backup --dry-run=$dry_run --os $os --with-apps=$with_apps
 }
 
-#restore hyprland configs
+#restore OS/desktop and Hyprland configs
 @category backup
-@search-terms hyprland restore
+@search-terms hyprland omarchy ubuntu os restore
 export def "hyprlnd restore" [
-    --dry-run     # Preview actions without modifying filesystem
+    --dry-run            # Preview actions without modifying filesystem
+    --os: string = ""    # Target OS override (cachyos|ubuntu; auto-detected when omitted)
+    --with-apps          # Also run individual app restores after OS/desktop configs
 ] {
-    perform-hyprland-restore --dry-run=$dry_run
+    perform-hyprland-restore --dry-run=$dry_run --os $os --with-apps=$with_apps
 }
+
+export alias "os-config backup" = hyprlnd backup
+export alias "os-config restore" = hyprlnd restore
 
 #backup ttt settings
 @category backup
