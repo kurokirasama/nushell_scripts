@@ -742,6 +742,249 @@ export def check-quickshell-compat []: nothing -> record {
   }
 }
 
+# Format a Quickshell compatibility warning without duplicating its prefix.
+export def format-quickshell-warning [warning: string]: nothing -> string {
+  let trimmed = ($warning | ansi strip | str trim)
+  if ($trimmed =~ "(?i)^compatibility warning:") {
+    $trimmed
+  } else {
+    $"COMPATIBILITY WARNING: ($trimmed)"
+  }
+}
+
+# Parse an LC_ALL=C pacman Build Date string into a Unix epoch timestamp (0 on failure).
+export def parse-pacman-date [s: string]: nothing -> int {
+  let norm = ($s | str trim | str replace --all --regex '\s+' ' ')
+  try {
+    $"($norm) +0000" | into datetime --format "%a %b %d %H:%M:%S %Y %z" | format date "%s" | into int
+  } catch {
+    0
+  }
+}
+
+# Parse LC_ALL=C pacman -Si quickshell output into repo/version/build metadata rows.
+export def parse-pacman-si-quickshell [text: string]: nothing -> table {
+  $text
+  | str replace --all "\r\n" "\n"
+  | str trim
+  | split row "\n\n"
+  | where {|blk| ($blk | str trim | is-not-empty) }
+  | each {|blk|
+      mut repo = ""
+      mut version = ""
+      mut build_date = ""
+      for line in ($blk | lines) {
+        if ($line =~ '^\s*Repository\s*:') {
+          $repo = ($line | str replace --regex '^\s*Repository\s*:\s*' '' | str trim)
+        } else if ($line =~ '^\s*Version\s*:') {
+          $version = ($line | str replace --regex '^\s*Version\s*:\s*' '' | str trim)
+        } else if ($line =~ '^\s*Build Date\s*:') {
+          $build_date = ($line | str replace --regex '^\s*Build Date\s*:\s*' '' | str trim)
+        }
+      }
+      {
+        repo: $repo
+        version: $version
+        build_date: $build_date
+        build_ts: (parse-pacman-date $build_date)
+      }
+    }
+  | where {|r| ($r.repo | is-not-empty) and ($r.version | is-not-empty) }
+}
+
+# Parse LC_ALL=C pacman -Qi <pkg> output into installed package metadata.
+export def parse-pacman-qi-package [text: string]: nothing -> record {
+  mut repo = ""
+  mut name = ""
+  mut version = ""
+  mut build_date = ""
+  for line in ($text | str replace --all "\r\n" "\n" | lines) {
+    if ($line =~ '^\s*Installed From\s*:') {
+      $repo = ($line | str replace --regex '^\s*Installed From\s*:\s*' '' | str trim)
+    } else if ($line =~ '^\s*Name\s*:') {
+      $name = ($line | str replace --regex '^\s*Name\s*:\s*' '' | str trim)
+    } else if ($line =~ '^\s*Version\s*:') {
+      $version = ($line | str replace --regex '^\s*Version\s*:\s*' '' | str trim)
+    } else if ($line =~ '^\s*Build Date\s*:') {
+      $build_date = ($line | str replace --regex '^\s*Build Date\s*:\s*' '' | str trim)
+    }
+  }
+  {
+    repo: $repo
+    name: $name
+    version: $version
+    build_date: $build_date
+    build_ts: (parse-pacman-date $build_date)
+  }
+}
+
+# Return preference rank (lower is preferred) for Quickshell binary repositories.
+export def quickshell-repo-rank [repo: string]: nothing -> int {
+  match $repo {
+    "cachyos-extra-v3" => 0
+    "cachyos-extra-v4" => 1
+    "cachyos-extra-znver4" => 2
+    "extra" => 3
+    "omarchy" => 4
+    _ => 5
+  }
+}
+
+# Rank Quickshell binary repo candidates into Tier 1 (>= qt6_build_ts) and Tier 2 (< qt6_build_ts).
+export def select-quickshell-remediation-candidates [
+  candidates: table
+  qt6_build_ts: int
+  installed_qs: record
+]: nothing -> table {
+  let inst_ts = ($installed_qs.build_ts? | default 0)
+  let inst_repo = ($installed_qs.repo? | default "")
+  let inst_ver = ($installed_qs.version? | default "")
+
+  let eligible = (
+    $candidates
+    | where {|c|
+        let same_broken = ($c.repo == $inst_repo) and ($c.version == $inst_ver)
+        let older_or_equal = ($inst_ts > 0) and ($c.build_ts <= $inst_ts)
+        ($c.build_ts > 0) and (not $same_broken) and (not $older_or_equal)
+      }
+  )
+
+  let tier1 = (
+    $eligible
+    | where {|c| ($qt6_build_ts > 0) and ($c.build_ts >= $qt6_build_ts) }
+    | each {|c| $c | merge { tier: 1, repo_rank: (quickshell-repo-rank $c.repo) } }
+    | sort-by -r build_ts
+    | sort-by repo_rank
+  )
+
+  let tier2 = (
+    $eligible
+    | where {|c| ($qt6_build_ts <= 0) or ($c.build_ts < $qt6_build_ts) }
+    | each {|c| $c | merge { tier: 2, repo_rank: (quickshell-repo-rank $c.repo) } }
+    | sort-by repo_rank
+    | sort-by -r build_ts
+  )
+
+  $tier1 ++ $tier2
+}
+
+# Best-effort restart of active Quickshell consumers after package remediation.
+export def restart-quickshell-consumers []: nothing -> list<string> {
+  mut restarted = []
+  if (which omarchy-restart-shell | is-not-empty) {
+    let om_proc = (do { ^pgrep -f "^(/usr/bin/)?quickshell.*omarchy/shell" } | complete)
+    if $om_proc.exit_code == 0 {
+      let res = (do { ^omarchy-restart-shell } | complete)
+      if $res.exit_code == 0 {
+        $restarted = ($restarted | append "omarchy-shell")
+      }
+    }
+  }
+  if (which systemctl | is-not-empty) {
+    let vox_active = (do { ^systemctl --user is-active voxtype.service } | complete)
+    if ($vox_active.stdout | str trim) == "active" {
+      let res = (do { ^systemctl --user restart voxtype.service } | complete)
+      if $res.exit_code == 0 {
+        $restarted = ($restarted | append "voxtype.service")
+      }
+    }
+  }
+  $restarted
+}
+
+# Detect and auto-remediate Quickshell Qt ABI mismatch using compatible binary repositories.
+export def remediate-quickshell-compat [--dry-run]: nothing -> record {
+  let qs = (check-quickshell-compat)
+  if (not $qs.installed) or $qs.compatible {
+    return { status: "compatible", action: "none", installed: $qs.installed, compatible: true, warning: "" }
+  }
+
+  print (echo-r (format-quickshell-warning $qs.warning))
+
+  let meta = (with-env { LC_ALL: "C" } {
+    let si_res = (do { ^pacman -Si quickshell } | complete)
+    let qt_res = (do { ^pacman -Qi qt6-base } | complete)
+    let qi_qs_res = (do { ^pacman -Qi quickshell } | complete)
+    let inst_pkg = if $qi_qs_res.exit_code == 0 {
+      (parse-pacman-qi-package $qi_qs_res.stdout) | insert pkg "quickshell"
+    } else {
+      let qi_git_res = (do { ^pacman -Qi quickshell-git } | complete)
+      if $qi_git_res.exit_code == 0 {
+        (parse-pacman-qi-package $qi_git_res.stdout) | insert pkg "quickshell-git"
+      } else {
+        { repo: "", name: "quickshell", version: "", build_date: "", build_ts: 0, pkg: "quickshell" }
+      }
+    }
+    {
+      candidates: (if $si_res.exit_code == 0 { parse-pacman-si-quickshell $si_res.stdout } else { [] })
+      qt6: (if $qt_res.exit_code == 0 { parse-pacman-qi-package $qt_res.stdout } else { { build_ts: 0 } })
+      installed_qs: $inst_pkg
+    }
+  })
+
+  let ranked = (select-quickshell-remediation-candidates $meta.candidates $meta.qt6.build_ts $meta.installed_qs)
+  if ($ranked | is-empty) {
+    print (echo-y "No newer compatible binary repo package is available yet. Rebuild from AUR: 'paru -S --rebuild quickshell-git'")
+    return {
+      status: "manual_rebuild_required"
+      action: "none"
+      compatible: false
+      recommended_cmd: "paru -S --rebuild quickshell-git"
+      candidates: []
+    }
+  }
+
+  let ask_args = (if ($meta.installed_qs.pkg == "quickshell-git") { ["--ask", "4"] } else { [] })
+
+  if $dry_run {
+    let top = $ranked.0
+    let cmd_preview = (["sudo", "pacman", "-S", "--noconfirm"] ++ $ask_args ++ [$"($top.repo)/quickshell"] | str join " ")
+    print (echo-y $"[DRY-RUN] Would remediate Quickshell ABI via: ($cmd_preview) \(($top.version), built ($top.build_date)\)")
+    return {
+      status: "dry_run"
+      action: "would_install"
+      compatible: false
+      candidate: $top
+      candidates: $ranked
+    }
+  }
+
+  for cand in $ranked {
+    let target = $"($cand.repo)/quickshell"
+    print (echo-y $"Attempting Quickshell ABI remediation from ($target) \(($cand.version), built ($cand.build_date)\)...")
+    let install_args = (["pacman", "-S", "--noconfirm"] ++ $ask_args ++ [$target])
+    let inst_res = (do { ^sudo ...$install_args } | complete)
+    if $inst_res.exit_code != 0 {
+      print (echo-y $"Install of ($target) failed \(exit ($inst_res.exit_code)\); trying next candidate if available...")
+      continue
+    }
+    let post = (check-quickshell-compat)
+    if $post.compatible {
+      let restarted = (restart-quickshell-consumers)
+      let restart_note = if ($restarted | is-empty) { "" } else { $" \(restarted: ($restarted | str join ', ')\)" }
+      print (echo-g $"Quickshell ABI remediated via ($target) \(($cand.version)\)($restart_note).")
+      return {
+        status: "remediated"
+        action: "installed"
+        compatible: true
+        repo: $cand.repo
+        version: $cand.version
+        restarted: $restarted
+      }
+    }
+    print (echo-y $"($target) remained ABI-incompatible; trying next candidate if available...")
+  }
+
+  print (echo-y "All binary repo candidates remain ABI-incompatible with current Qt. Rebuild from AUR: 'paru -S --rebuild quickshell-git'")
+  {
+    status: "manual_rebuild_required"
+    action: "failed"
+    compatible: false
+    recommended_cmd: "paru -S --rebuild quickshell-git"
+    candidates: $ranked
+  }
+}
+
 # Check if a reboot is recommended based on log inspection and system markers
 export def check-reboot-needed [log_path: string = "/tmp/omarchy-update.log"]: nothing -> record {
   mut needed = false
@@ -1104,8 +1347,7 @@ export def supgrade [--old(-o),--cargo_aps(-c),--skip-mirrors,--skip-cache-clean
     # Post-upgrade health checks (Quickshell compatibility and reboot recommendations)
     let qs = (check-quickshell-compat)
     if $qs.installed and (not $qs.compatible) {
-      print (echo-r $"COMPATIBILITY WARNING: ($qs.warning)")
-      print (echo-y "Quickshell ABI is incompatible with current Qt. Rebuild or update the package: 'sudo pacman -S extra/quickshell'")
+      remediate-quickshell-compat | ignore
     }
     let reboot = (check-reboot-needed)
     if $reboot.needed {

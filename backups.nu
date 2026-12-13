@@ -663,7 +663,7 @@ export def perform-hyprland-backup [
     if $dry_run {
         print (echo-g $"[DRY-RUN] Would backup ($target_os) configurations from ($src_dir) to ($dst_dir)")
         if $cachyos {
-            print "  Directories: hypr, omarchy, fontconfig, wallust, eww, wlogout, waybar, swaync, rofi, walker, mako, gtk-3.0, gtk-4.0, qt6ct, qt5ct, environment.d, ghostty, xkb, voxtype, zathura, zed, systemd/user"
+            print "  Directories: hypr, omarchy, fontconfig, wallust, eww, wlogout, waybar, swaync, rofi, walker, mako, gtk-3.0, gtk-4.0, qt6ct, qt5ct, environment.d, ghostty, xkb, voxtype, zathura, zed, mise, systemd/user"
             print "  Omarchy share overlay: omarchy-share-overlay.7z (excluding .git, themes, *.bak)"
             print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
             print "  Standalone files: .gtkrc-2.0, mimeapps.list, xdg-terminals.list, screensaver.txt, sync-bar-theming.sh, hypridle.conf, voxtype_config.toml, auto-power-profile, greeter.toml, sync.toml"
@@ -713,7 +713,8 @@ export def perform-hyprland-backup [
                 { dir: "xkb", arch: "xkb" },
                 { dir: "voxtype", arch: "voxtype" },
                 { dir: "zathura", arch: "zathura" },
-                { dir: "zed", arch: "zed" }
+                { dir: "zed", arch: "zed" },
+                { dir: "mise", arch: "mise" }
             ]
 
             for item in $cachy_dirs {
@@ -1101,6 +1102,23 @@ export def perform-hyprland-restore [
                 for bin_item in (glob ($share_dir | path join "bin" "*")) {
                     if (($bin_item | path type) == "file") {
                         try { chmod +x $bin_item } catch {}
+                    }
+                }
+                if (not $sandboxed) and (not $skip_system) {
+                    for bin_name in ["omarchy-agent-opn", "omarchy-agent", "omarchy-default-agent"] {
+                        let b_path = ($share_dir | path join "bin" $bin_name)
+                        if ($b_path | path exists) {
+                            try {
+                                do { ^sudo ln -sfn $b_path ("/usr/local/bin" | path join $bin_name) } | complete
+                            } catch {}
+                        }
+                    }
+                    let cleanup_mod = ($linux_backup | path join "scripts" "omarchy_agent_cleanup.nu")
+                    if ($cleanup_mod | path exists) {
+                        try {
+                            let nu_cmd = $"use '($cleanup_mod)' [cleanup-unwanted-omarchy-agents]; cleanup-unwanted-omarchy-agents --clean-config-dirs | ignore"
+                            do { ^nu --no-config-file --no-std-lib -c $nu_cmd } | complete
+                        } catch {}
                     }
                 }
             }
