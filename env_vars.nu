@@ -13,7 +13,10 @@ let negative_prompt = "placeholder_negative_prompt"
 #MY_ENV_VARS
 $env.MY_ENV_VARS = {}
 
-let is_windows = (sys host | get name | str lowercase) == "windows"
+let os_name_lower = (sys host | get name | str lowercase)
+let is_windows = $os_name_lower == "windows"
+let is_arch_family_env = ($os_name_lower | str contains "cachyos") or ($os_name_lower | str contains "arch") or ($os_name_lower in ["manjaro", "endeavouros", "garuda", "artix"])
+let use_local_go_bin = (not $is_windows) and (not ($is_arch_family_env and ("/usr/bin/go" | path exists)))
 
 let base_linux = if $is_windows {
   r#'C:\Users\username\AppData\Roaming\nushell\linux'#
@@ -149,7 +152,7 @@ $env.PATH = (
   $env.PATH
   | split row (char esep)
   | prepend (if ($matlab_active_bin | is-not-empty) { $matlab_active_bin } else { "" })
-  | prepend ('/usr/local/go/bin' | path expand)
+  | prepend (if $use_local_go_bin { '/usr/local/go/bin' | path expand } else { "" })
   | prepend ('~/go/bin/' | path expand)
   | prepend ('~/.local/bin' | path expand)
   | prepend ($base_yandex | path join "my_scripts" "bash_for_nushell")
@@ -168,7 +171,12 @@ $env.PATH = (
   | prepend ("~/.opencode/bin" | path expand)
 )
 
-$env.PATH = $env.PATH | uniq | where {path exists}
+$env.PATH = (
+  $env.PATH
+  | uniq
+  | where { path exists }
+  | where {|p| (not ($is_arch_family_env and ("/usr/bin/go" | path exists))) or (($p | str trim --right --char "/") != "/usr/local/go/bin") }
+)
 
 # Disarm _fzf_integration.nu keybindings in favor of native input list keybindings
 $env.FZF_CTRL_T_COMMAND = ""

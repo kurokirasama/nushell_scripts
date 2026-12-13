@@ -2399,6 +2399,60 @@ def nchat-install-build [build_dir: string] {
   }
 }
 
+# Resolve the AUR helper's src cache directory for a package (empty for pacman/unknown).
+export def nchat-aur-cache-src-dir [
+  helper: string
+  pkg: string
+  --cache-root: string = ""
+]: nothing -> string {
+  let root = if ($cache_root | is-not-empty) {
+    $cache_root | path expand
+  } else if (($env.XDG_CACHE_HOME? | default "") | is-not-empty) {
+    $env.XDG_CACHE_HOME | path expand
+  } else {
+    "~/.cache" | path expand
+  }
+  match $helper {
+    "paru" => ($root | path join "paru" "clone" $pkg "src")
+    "yay" => ($root | path join "yay" $pkg "src")
+    _ => ""
+  }
+}
+
+# Recursively restore user write permissions on an AUR src dir so makepkg can clean
+# read-only 0555 Go toolchain/module caches created by GOTOOLCHAIN=auto.
+export def nchat-unlock-aur-cache [src_dir: string]: nothing -> bool {
+  if ($src_dir | is-empty) or (not ($src_dir | path exists)) {
+    return false
+  }
+  let res = do { ^chmod -R u+w $src_dir } | complete
+  if $res.exit_code == 0 {
+    true
+  } else {
+    print (echo-y $"Warning: failed to unlock AUR cache at ($src_dir): ($res.stderr | str trim)")
+    false
+  }
+}
+
+# Strip stale /usr/local/go/bin from PATH on Arch/CachyOS when system /usr/bin/go exists,
+# preserving list vs string PATH type.
+export def nchat-arch-build-path [
+  current_path?: any
+  --local-go-bin: string = "/usr/local/go/bin"
+  --system-go: string = "/usr/bin/go"
+] {
+  let path = if ($current_path == null) { $env.PATH } else { $current_path }
+  if not ($system_go | path exists) {
+    return $path
+  }
+  let target = ($local_go_bin | str trim --right --char "/")
+  if ($path | describe) == "string" {
+    $path | split row ":" | where {|p| ($p | is-not-empty) and (($p | str trim --right --char "/") != $target) } | str join ":"
+  } else {
+    $path | where {|p| ($p | str trim --right --char "/") != $target }
+  }
+}
+
 #update nchat (wsp)
 @category sudo
 export def "apps-update nchat" [
@@ -2429,8 +2483,17 @@ export def "apps-update nchat" [
       return
     }
 
+    let cache_src = (nchat-aur-cache-src-dir $helper $pkg)
+    nchat-unlock-aur-cache $cache_src | ignore
+
     print (echo-g $"Updating ($pkg) via ($helper)...")
-    let res = do { ^$helper ...($install_flag | split row " ") $pkg } | complete
+    let res = try {
+      with-env { PATH: (nchat-arch-build-path) } {
+        do { ^$helper ...($install_flag | split row " ") $pkg } | complete
+      }
+    } finally {
+      nchat-unlock-aur-cache $cache_src | ignore
+    }
     if $res.exit_code == 0 {
       print (echo-g $"✓ Successfully updated ($pkg)")
     } else {
@@ -4306,6 +4369,47 @@ export def not-installed-failure [log: string]: nothing -> string {
   $NOT_INSTALLED_SIGNATURES | where {|sig| $haystack | str contains $sig } | first | default ""
 }
 
+const NON_APP_TODO_PATTERNS = [
+  '^review cachyos drift draft\b'
+  '^failed to update\b'
+  '^link-skills(\s|$)'
+  '^quemar iso\b'
+]
+
+# Return true for operational or manual-review Habitica todos that share the
+# software-updates-<host> tag but are not app update notifications.
+export def is-non-app-todo [text: string]: nothing -> bool {
+  let norm = ($text | str trim | str lowercase)
+  if ($norm | is-empty) { return false }
+  $NON_APP_TODO_PATTERNS | any {|pat| $norm =~ $pat }
+}
+
+# Return true only when an unmatched todo explicitly looks like a software
+# update or release notification (safe to auto-complete when absent).
+export def is-software-update-todo [text: string]: nothing -> bool {
+  let norm = ($text | str trim | str lowercase)
+  if ($norm | is-empty) { return false }
+  (
+    ($norm | str contains "apps-update ")
+    or ($norm =~ '\[[^\]]+/[^\]]+\]')
+    or ($norm =~ '\brelease(s|d)?\b')
+    or ($norm =~ '^(update|upgrade)\s+')
+  )
+}
+
+# Pure decision classifier for unmatched todos in apps-update from-todos.
+export def classify-unmatched-todo [text: string, app_installed: bool]: nothing -> string {
+  if (is-non-app-todo $text) {
+    "skip-non-app"
+  } else if $app_installed {
+    "unmatched-installed"
+  } else if (is-software-update-todo $text) {
+    "complete-not-installed"
+  } else {
+    "leave-unrecognized"
+  }
+}
+
 #update apps from habitica todos
 export def "apps-update from-todos" [--dry-run, --skip-sudo] {
   let hostname = sys host | get hostname
@@ -4341,8 +4445,14 @@ export def "apps-update from-todos" [--dry-run, --skip-sudo] {
   # Match todos against command name and description
   mut matched = []
   mut unmatched_installed = []
+  mut skipped_non_app = []
 
   for todo in $all_todos {
+    if (is-non-app-todo $todo.text) {
+      $skipped_non_app = ($skipped_non_app | append $todo)
+      continue
+    }
+
     let text_lower = $todo.text | str lowercase
     let found = $commands_info | where {|c|
       let n = $c.name
@@ -4376,15 +4486,21 @@ export def "apps-update from-todos" [--dry-run, --skip-sudo] {
         }
       }
 
-      if $app_installed {
-        $unmatched_installed = $unmatched_installed | append $todo
-      } else {
-        # App is not installed on the system, mark the todo as done
-        if not $dry_run {
-          print $"(ansi yellow)App is not installed on this system. Marking todo '($todo.text)' as completed.(ansi reset)"
-          h complete-todos --ids [$todo._id]
-        } else {
-          print $"(ansi yellow)[Dry Run] App is not installed. Would mark todo '($todo.text)' as completed.(ansi reset)"
+      match (classify-unmatched-todo $todo.text $app_installed) {
+        "unmatched-installed" => {
+          $unmatched_installed = ($unmatched_installed | append $todo)
+        }
+        "complete-not-installed" => {
+          # App is not installed on the system, mark the todo as done
+          if not $dry_run {
+            print $"(ansi yellow)App is not installed on this system. Marking todo '($todo.text)' as completed.(ansi reset)"
+            h complete-todos --ids [$todo._id]
+          } else {
+            print $"(ansi yellow)[Dry Run] App is not installed. Would mark todo '($todo.text)' as completed.(ansi reset)"
+          }
+        }
+        _ => {
+          $skipped_non_app = ($skipped_non_app | append $todo)
         }
       }
     }
@@ -4408,12 +4524,20 @@ export def "apps-update from-todos" [--dry-run, --skip-sudo] {
     } else {
       print "No pending software update todos for installed apps found."
     }
+    if ($skipped_non_app | is-not-empty) {
+      print "\nSkipped non-app / unrecognized todos (left pending on Habitica):"
+      print ($skipped_non_app | select text | table)
+    }
     return
   }
 
   if $dry_run {
     print $"\nDry run — ($matched | length) (if ($matched | length) == 1 { "update" } else { "updates" }) matched:"
     print ($matched | select todo_text update_command | table)
+    if ($skipped_non_app | is-not-empty) {
+      print "\nSkipped non-app / unrecognized todos (left pending on Habitica):"
+      print ($skipped_non_app | select text | table)
+    }
     return
   }
 
@@ -4472,6 +4596,10 @@ export def "apps-update from-todos" [--dry-run, --skip-sudo] {
   if $failed > 0 {
     print "\nFailed updates:"
     print ($results | where status == "failed" | select todo_text update_command | table)
+  }
+  if ($skipped_non_app | is-not-empty) {
+    print "\nSkipped non-app / unrecognized todos (left pending on Habitica):"
+    print ($skipped_non_app | select text | table)
   }
 }
 
