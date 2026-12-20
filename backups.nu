@@ -459,19 +459,37 @@ export def "ghostty restore" [--os: string = ""] {
   }
 }
 
-#backup cliamp settings
+#backup cliamp settings (including v3 Wasm plugins and trust metadata)
 @category backup
 @search-terms cliamp backup
 export def "cliamp-backup" [] {
-  cd $env.MY_ENV_VARS.linux_backup
-  7z max cliamp_config.7z ("~/.config/cliamp" | path expand) -x!*.log -x!*.sock -x!*.pid
+  let backup_dir = (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
+  let src_dir = ($env.HOME | path join ".config" "cliamp")
+  if not ($src_dir | path exists) {
+    return-error $"cliamp config directory not found at ($src_dir)"
+  }
+  let archive = ($backup_dir | path join "cliamp_config.7z")
+  mkdir $backup_dir
+  let staging = (mktemp -d -t cliamp_backup_XXXXXX)
+  let staged = ($staging | path join "cliamp_config.7z")
+  try {
+    let res = (do {
+      ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on $staged $src_dir "-xr!*.log" "-xr!*.sock" "-xr!*.sock.lock" "-xr!*.pid" "-xr!*.lock"
+    } | complete)
+    if ($res.exit_code == 0) and ($staged | path exists) {
+      mv -f $staged $archive
+    } else {
+      return-error $"Failed to archive ($src_dir) \(exit ($res.exit_code)\): ($res.stderr | str trim)"
+    }
+  } finally {
+    try { rm -rf $staging } catch {}
+  }
 }
 
-#restore cliamp settings
+#restore cliamp settings (preserving v3 Wasm plugins and trust metadata)
 @category backup
 @search-terms cliamp restore
 export def "cliamp-restore" [--os: string = ""] {
-  let target_os = (resolve-backup-os $os)
   let backup_dir = (try { $env.MY_ENV_VARS.linux_backup } catch { "~/Yandex.Disk/Backups/linux" } | path expand)
   let cliamp_7z = if (($backup_dir | path join "cliamp_config.7z") | path exists) {
     $backup_dir | path join "cliamp_config.7z"
@@ -490,14 +508,31 @@ export def "cliamp-restore" [--os: string = ""] {
     print (echo-y $"Notice: cliamp archive not found in ($backup_dir)")
   }
 
-  if $target_os == "cachyos" {
-    let wrapper_dir = ($env.HOME | path join ".local" "bin")
-    mkdir $wrapper_dir
-    let wrapper_script = "#!/bin/bash\nexport PATH=\"$HOME/.config/cliamp/bin:$PATH\"\nexec /usr/local/bin/cliamp \"$@\"\n"
-    let wrapper_path = ($wrapper_dir | path join "cliamp-wrapper")
-    $wrapper_script | save -f $wrapper_path
-    try { chmod +x $wrapper_path } catch {}
-    print (echo-g "✓ Deployed ~/.local/bin/cliamp-wrapper for CachyOS")
+  let plugins_dir = ($dest | path join "cliamp" "plugins")
+  let has_ytmusic = if ($plugins_dir | path exists) {
+    try {
+      ls $plugins_dir
+      | where type == file
+      | where {|f| ($f.name | path basename) =~ 'ytmusic.*\.wasm$' }
+      | is-not-empty
+    } catch {
+      false
+    }
+  } else {
+    false
+  }
+  let trust_file = ($plugins_dir | path join ".trust.json")
+  let is_trusted = if ($trust_file | path exists) {
+    try {
+      open $trust_file | get --optional plugins.ytmusic | default "" | is-not-empty
+    } catch {
+      false
+    }
+  } else {
+    false
+  }
+  if not ($has_ytmusic and $is_trusted) {
+    print (echo-y "Notice: cliamp plugin 'provider-ytmusic' is missing or untrusted. Run: cliamp plugins install cliamp/provider-ytmusic && cliamp setup ytmusic")
   }
 }
 

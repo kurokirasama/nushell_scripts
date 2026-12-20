@@ -2949,16 +2949,65 @@ export def "apps-update omarchy" [--dry-run]: nothing -> any {
   } catch {|e| print (echo-r $"Omarchy update failed: ($e.msg)")}
 }
 
-#update open-code
+# Pinned OpenCode 1.x version. Upstream /install now serves v2; install explicitly from npm.
+export def opencode-pinned-version []: nothing -> string {
+  "1.19.6"
+}
+
+export def opencode-npm-package [arch: string]: nothing -> string {
+  match ($arch | str trim | str lowercase) {
+    "x86_64" | "amd64" => "opencode-linux-x64"
+    "aarch64" | "arm64" => "opencode-linux-arm64"
+    _ => { error make {msg: $"Unsupported architecture for OpenCode pinned install: ($arch)"} }
+  }
+}
+
+export def opencode-version-allowed [version: string]: nothing -> bool {
+  let normalized = ($version | str trim | str replace --regex '^v' '')
+  ($normalized =~ '^1\.19\.\d+$')
+}
+
+#update open-code (pinned; reject v2)
 export def "apps-update open-code" [] {
+  let pinned_version = (opencode-pinned-version)
   let old_version = try { (^opencode --version | str trim) } catch { "not installed" }
   print $"Current OpenCode version: ($old_version)"
-  
-  print "Updating OpenCode..."
-  bash -c "curl -fsSL https://opencode.ai/install | bash"
-  
+  print $"Updating OpenCode to pinned version ($pinned_version)..."
+
+  let arch = (^uname -m | str trim)
+  let pkg = (opencode-npm-package $arch)
+  let tarball_url = $"https://registry.npmjs.org/($pkg)/-/($pkg)-($pinned_version).tgz"
+  let work_dir = (^mktemp -d | str trim)
+
+  try {
+    let archive = ($work_dir | path join $"($pkg)-($pinned_version).tgz")
+    let download = (do { ^curl -fsSL -o $archive $tarball_url } | complete)
+    if $download.exit_code != 0 {
+      error make {msg: $"Failed to download OpenCode ($pinned_version): ($download.stderr)"}
+    }
+    let extract = (do { ^tar -xzf $archive -C $work_dir "package/bin/opencode" } | complete)
+    if $extract.exit_code != 0 {
+      error make {msg: $"Failed to extract OpenCode ($pinned_version): ($extract.stderr)"}
+    }
+    let source = ($work_dir | path join "package" "bin" "opencode")
+    let destination = ("~/.opencode/bin/opencode" | path expand)
+    mkdir ($destination | path dirname)
+    let installed = (do { ^install -m 0755 $source $destination } | complete)
+    if $installed.exit_code != 0 {
+      error make {msg: $"Failed to install OpenCode binary: ($installed.stderr)"}
+    }
+    rm -f ("~/.opencode/bin/opencode2" | path expand)
+  } catch {|e|
+    try { rm -rf $work_dir } catch {}
+    error make {msg: $"OpenCode pinned install failed: ($e.msg)"}
+  }
+  try { rm -rf $work_dir } catch {}
+
   let new_version = try { (^opencode --version | str trim) } catch { "install failed" }
   print $"New OpenCode version: ($new_version)"
+  if not (opencode-version-allowed $new_version) {
+    error make {msg: $"OpenCode version ($new_version) is not an allowed 1.19.x pin (expected ($pinned_version))"}
+  }
 }
 #update rtk (AI orchestrator)
 export def "apps-update rtk" [
@@ -3440,10 +3489,39 @@ export def "apps-update zed-windows" [] {
     rm Zed-x86_64.exe
 }
 
-#update cliamp
+# Check whether any cliamp Wasm plugins (.wasm) are installed in the plugins directory
+export def _cliamp-has-installed-plugins [
+  --plugins-dir: string = "" # override plugins directory for testing
+]: nothing -> bool {
+  let dir = if ($plugins_dir | is-not-empty) {
+    $plugins_dir | path expand
+  } else {
+    $env.HOME | path join ".config" "cliamp" "plugins"
+  }
+  if not ($dir | path exists) {
+    return false
+  }
+  try {
+    ls $dir
+    | where type == file
+    | where {|f| ($f.name | path basename) =~ '\.wasm$' }
+    | is-not-empty
+  } catch {
+    false
+  }
+}
+
+#update cliamp and installed Wasm plugins
 @category sudo
 export def "apps-update cliamp" [] {
-        sudo cliamp upgrade
+  ^sudo cliamp upgrade
+  if (_cliamp-has-installed-plugins) {
+    print (echo-g "Updating cliamp Wasm plugins...")
+    let res = (^cliamp plugins update --all --yes | complete)
+    if $res.exit_code != 0 {
+      print (echo-y $"Warning: cliamp plugins update exited ($res.exit_code): ($res.stderr | str trim)")
+    }
+  }
 }
 
 #update ghostty terminal

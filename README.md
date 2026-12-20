@@ -500,12 +500,12 @@ These custom functions offer enhanced directory navigation capabilities. They al
 | `wifi-pass` | get wifi pass |
 | `wsp` | No description provided. |
 | `xls2csv` | xls/ods 2 csv |
+| `ycliamp` | lean wrapper for cliamp v3 (YouTube/YouTube Music Wasm providers & local playlists) |
 | `ydx` | yandex-disk wrappers |
 | `yt-api` | youtube api implementation to get playlists and songs info |
 | `yt-get-access-token` | Main function to get a valid access token, handling refresh automatically |
 | `ytcli` | yewtube |
 | `ytm` | play youtube music with playlist items pulled from local database  First run `yt-api download-music-playlists` |
-| `ytm2` | wrapper for cliamp |
 | `zed-backup` | No description provided. |
 | `zed-restore` | No description provided. |
 
