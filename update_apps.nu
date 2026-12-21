@@ -3745,12 +3745,76 @@ export def ensure-context-mode-v1 []: nothing -> path {
   $cli
 }
 
+# Patch a single agy hooks.json file to use isolated v1 CLI and flat event schemas
+def _patch-agy-hooks-file [
+  cli: path
+  hooks_path: path
+]: nothing -> nothing {
+  mut hooks = open $hooks_path
+  if ("hooks" in ($hooks | columns)) {
+    $hooks = $hooks | upsert "context-mode" ($hooks | get hooks) | reject hooks
+  }
+
+  let cm = $hooks | get -o "context-mode"
+  if ($cm | is-not-empty) {
+    mut updated_cm = $cm
+    # Rewrite un-isolated "context-mode hook" commands without risking double-prefixing
+    for ev in ["PreToolUse", "PostToolUse"] {
+      let groups = $updated_cm | get -o $ev
+      if ($groups | is-not-empty) {
+        let patched_groups = $groups | each { |grp|
+          let inner = $grp | get -o hooks
+          if ($inner | is-not-empty) {
+            let patched_inner = $inner | each { |h|
+              let cmd = $h | get -o command | default ""
+              if ($cmd | str starts-with "context-mode hook") {
+                $h | upsert command ($cmd | str replace "context-mode hook" $"node ($cli) hook")
+              } else {
+                $h
+              }
+            }
+            $grp | upsert hooks $patched_inner
+          } else {
+            $grp
+          }
+        }
+        $updated_cm = $updated_cm | upsert $ev $patched_groups
+      }
+    }
+
+    # In agy, SessionStart, PreInvocation, PostInvocation, and Stop are flat lists of handler objects
+    for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+      let flat_events = $updated_cm | get -o $ev
+      if ($flat_events | is-not-empty) {
+        let flattened = if ($flat_events | first | get -o hooks | is-not-empty) {
+          $flat_events | each { |item| $item.hooks } | flatten
+        } else {
+          $flat_events
+        }
+        let patched_flat = $flattened | each { |h|
+          let cmd = $h | get -o command | default ""
+          if ($cmd | str starts-with "context-mode hook") {
+            $h | upsert command ($cmd | str replace "context-mode hook" $"node ($cli) hook")
+          } else {
+            $h
+          }
+        }
+        $updated_cm = $updated_cm | upsert $ev $patched_flat
+      }
+    }
+
+    $hooks = $hooks | upsert "context-mode" $updated_cm
+  }
+
+  $hooks | to json | save -f $hooks_path
+}
+
 # Patch the agy context-mode plugin to use isolated v1 CLI and agy-compatible schemas
 export def patch-context-mode-agy-plugin [
   cli: path
   plugin_dir: path
 ]: nothing -> nothing {
-  let mcp_path = ($plugin_dir | path join "mcp_config.json")
+  let mcp_path = $plugin_dir | path join "mcp_config.json"
   if ($mcp_path | path exists) {
     open $mcp_path
       | upsert mcpServers."context-mode".command "node"
@@ -3758,29 +3822,15 @@ export def patch-context-mode-agy-plugin [
       | save -f $mcp_path
   }
 
-  let hooks_path = ($plugin_dir | path join "hooks.json")
-  if ($hooks_path | path exists) {
-    mut hooks = (open $hooks_path)
-    if ("hooks" in ($hooks | columns)) {
-      $hooks = ($hooks | upsert "context-mode" ($hooks | get hooks) | reject hooks)
+  for hooks_path in [($plugin_dir | path join "hooks.json"), ($plugin_dir | path join "hooks" "hooks.json")] {
+    if ($hooks_path | path exists) {
+      _patch-agy-hooks-file $cli $hooks_path
     }
-
-    # In agy, Stop is a flat list of handler objects, not grouped with matcher & hooks
-    let stop_hooks = ($hooks | get -o "context-mode" | get -o Stop)
-    if ($stop_hooks | is-not-empty) and ($stop_hooks | first | get -o hooks | is-not-empty) {
-      let flattened_stop = ($stop_hooks | each { |item| $item.hooks } | flatten)
-      $hooks = ($hooks | upsert "context-mode" ($hooks."context-mode" | upsert Stop $flattened_stop))
-    }
-
-    let hook_json = ($hooks | to json)
-    $hook_json
-      | str replace --all "context-mode hook" $"node ($cli) hook"
-      | save -f $hooks_path
   }
 
-  let rule_path = ($plugin_dir | path join "rules" "context-mode.md")
+  let rule_path = $plugin_dir | path join "rules" "context-mode.md"
   if ($rule_path | path exists) and not ((open --raw $rule_path) | str starts-with "---") {
-    let body = (open --raw $rule_path)
+    let body = open --raw $rule_path
     $"---\ntrigger: always_on\n---\n\n($body)" | save -f $rule_path
   }
 }

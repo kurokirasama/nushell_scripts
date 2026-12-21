@@ -87,6 +87,7 @@ $env.MY_ENV_VARS = $env.MY_ENV_VARS
   | upsert webapps ($base_yandex | path join "webapps")
   | upsert address "123 Main Street, City, Country"
   | upsert base_yandex $base_yandex
+  | upsert yandex_sync_schedule { "lgomez-desktop": 0, "lgomez-hpnote": 20, "deathnote": 40 }
   | upsert OBSIDIAN_VAULT_ROOT ($base_yandex | path join "obsidian" "vaults")
 
 $env.MY_ENV_VARS = $env.MY_ENV_VARS | upsert hosts (try { try { open $env.MY_ENV_VARS.ips | columns } catch { [] } } catch { [] })

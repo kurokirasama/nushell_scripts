@@ -27,6 +27,7 @@ export use ./habitica.nu *
 export use ./network.nu *
 export use ./transmission.nu *
 export use ./yandex.nu *
+export use ./yandex_rclone_sync.nu *
 export use ./yt_api.nu *
 export use ./periodic_maintenance.nu *
 export use ./plots.nu *

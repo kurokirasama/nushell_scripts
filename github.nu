@@ -24,6 +24,9 @@ export def anonymize-env-vars [
         | str replace -a '"el huemul 6258, san pedro de la paz, chile"' '"123 Main Street, City, Country"'
         | str replace -a '"22101316G"' '"DEVICE_MAIN_ID"'
         | str replace -a '"ZTE BLADE A530"' '"DEVICE_SECONDARY_ID"'
+        | str replace -a '"lgomez-desktop"' '"host-desktop"'
+        | str replace -a '"lgomez-hpnote"' '"host-laptop-1"'
+        | str replace -a '"deathnote"' '"host-laptop-2"'
         | str replace -a "git@gitlab.com:kurokirasama/yandex.disk.git" "git@example.com:username/repo.git"
         | str replace -a "oracle-server.key" "id_rsa"
         | str replace -a "usuario" "username"

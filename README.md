@@ -502,6 +502,7 @@ These custom functions offer enhanced directory navigation capabilities. They al
 | `xls2csv` | xls/ods 2 csv |
 | `ycliamp` | lean wrapper for cliamp v3 (YouTube/YouTube Music Wasm providers & local playlists) |
 | `ydx` | yandex-disk wrappers |
+| `ydx sync` | Hourly bidirectional `rclone bisync` sync workaround (`init`, `align-mtimes`, `mv`, `snapshot`, `rename-detect`, `rename-apply`, `rename-policy`, `rename-policy-set`, `filters`, `status --json`, `logs`, `disable-daemon`, `install-cron`, `uninstall-cron`) with `rclone#8994` alert classification and personal OAuth client check |
 | `yt-api` | youtube api implementation to get playlists and songs info |
 | `yt-get-access-token` | Main function to get a valid access token, handling refresh automatically |
 | `ytcli` | yewtube |
