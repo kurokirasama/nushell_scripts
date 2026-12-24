@@ -44,15 +44,22 @@ export def "subl restore" [--os: string = ""] {
   7z x sublime-Packages.7z $"-o($dest)/" -y
 }
 
+# Resolve nchat's active config dir (nchat keeps using legacy ~/.nchat if present)
+def _nchat-active-config-dir []: nothing -> string {
+  let legacy = ($env.HOME | path join ".nchat")
+  if ($legacy | path exists) { $legacy } else { $env.HOME | path join ".config" "nchat" }
+}
+
 #backup nchat settings
 @category backup
 @search-terms nchat
 export def "nchat backup" [--os: string = ""] {
   cd $env.MY_ENV_VARS.linux_backup
 
-  let xdg_dir = ($env.HOME | path join ".config" "nchat")
-  let legacy_dir = ($env.HOME | path join ".nchat")
-  let source_dir = if ($xdg_dir | path exists) { $xdg_dir } else { $legacy_dir }
+  let source_dir = _nchat-active-config-dir
+  if not ($source_dir | path exists) {
+    return-error $"nchat config directory not found at ($source_dir)"
+  }
 
   7z max nchat_config.7z ($source_dir + "/*.conf")
 }
@@ -63,7 +70,7 @@ export def "nchat backup" [--os: string = ""] {
 export def "nchat restore" [--os: string = ""] {
   cd $env.MY_ENV_VARS.linux_backup
 
-  let dest = ($env.HOME | path join ".config" "nchat")
+  let dest = _nchat-active-config-dir
   mkdir $dest
   ^7z x nchat_config.7z $"-o($dest)" "*.conf" "-x!nchat_config" -y
 }
@@ -542,6 +549,18 @@ const OMARCHY_QML_PANELS = [
     { repo: "omarchy-agents-Panel.qml", rel: "shell/plugins/agents/Panel.qml" }
     { repo: "omarchy-monitor-Panel.qml", rel: "shell/plugins/panels/monitor/Panel.qml" }
 ]
+const HYPR_HOST_SPECIFIC_FILES = [
+    "hypr/hyprmoncfg-monitors.lua"
+    "hypr/monitors.lua"
+    "hypr/monitors.conf"
+    "hypr/wallpaper_effects/.wallpaper_current"
+    "hypr/wallust/wallust-hyprland.conf"
+]
+
+# 7z exclude flags for host-specific/stateful Hyprland files in shared hypr.7z
+def _hypr-host-specific-exclude-flags []: nothing -> list<string> {
+    $HYPR_HOST_SPECIFIC_FILES | each {|p| $"-xr!($p)" }
+}
 
 # Helper to archive <src_dir>/systemd/user into <dst_dir>/systemd-user.7z preserving symlinks
 def _archive-systemd-user [src_dir: string, dst_dir: string, staging_dir: string] {
@@ -756,8 +775,9 @@ export def perform-hyprland-backup [
                 let comp_path = ($src_dir | path join $item.dir)
                 if ($comp_path | path exists) {
                     let arch_file = ($staging_dir | path join $"($item.arch).7z")
+                    let extra_excludes = if ($item.dir == "hypr") { _hypr-host-specific-exclude-flags } else { [] }
                     try {
-                        let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $arch_file $comp_path } | complete)
+                        let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" ...$extra_excludes $arch_file $comp_path } | complete)
                         if $res.exit_code == 0 and ($arch_file | path exists) {
                             mv -f $arch_file ($dst_dir | path join $"($item.arch).7z")
                         } else {
@@ -1092,8 +1112,9 @@ export def perform-hyprland-restore [
         for archive in (glob ($src_dir | path join "*.7z")) {
             let base = ($archive | path basename)
             if $base in $NON_CONFIG_ARCHIVES { continue }
+            let exclude_flags = if $cachyos { _hypr-host-specific-exclude-flags } else { [] }
             try {
-                do { ^7z x -snl $archive $"-o($dst_dir)" -y } | complete
+                do { ^7z x -snl $archive $"-o($dst_dir)" -y ...$exclude_flags } | complete
             } catch { |err|
                 print $"Warning extracting ($archive): ($err.msg)"
             }

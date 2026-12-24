@@ -2658,6 +2658,12 @@ export def "apps-update yt-x" [
 #update ffmpeg with cuda and nv-codec-headers
 @category sudo
 export def "apps-update myffmpeg" [--force(-f)] {
+  # CachyOS ships a CUDA-enabled ffmpeg package; only compile when a custom binary exists.
+  if (is-cachyos) and not (($env.HOME | path join "software" "nvidia" "ffmpeg" "ffmpeg") | path exists) {
+    ^paru -S --needed --noconfirm ffmpeg
+    return
+  }
+
   cd ~/software/nvidia/nv-codec-headers
   let pull = git pull
 
@@ -2679,7 +2685,8 @@ export def "apps-update myffmpeg" [--force(-f)] {
 
   print (echo-g "updating ffmpeg...")
   git pull
-  ./configure --enable-nonfree --enable-cuda-nvcc --enable-libnpp --enable-gpl --enable-libx264 --enable-libx265 --extra-cflags=-I/usr/local/cuda/include --extra-ldflags=-L/usr/local/cuda/lib64
+  let cuda_root = if ("/opt/cuda/include" | path exists) { "/opt/cuda" } else { "/usr/local/cuda" }
+  ./configure --enable-nonfree --enable-cuda-nvcc --enable-libnpp --enable-gpl --enable-libx264 --enable-libx265 $"--extra-cflags=-I($cuda_root)/include" $"--extra-ldflags=-L($cuda_root)/lib64"
   bash -c "make -j $(nproc)"
   ./ffmpeg -h
 }
@@ -3404,7 +3411,7 @@ export def "apps-update cariddi" [] {
 
 #update termframe
 export def "apps-update termframe" [] {
-    cargo install --git https://github.com/pamburus/termframe.git --locked
+    cargo install --git https://github.com/pamburus/termframe.git --locked termframe
 }
 
 #update gowall
@@ -4021,7 +4028,7 @@ export def detect-matlab-root [--matlab-timeout: int = 15, --verbose] {
   ""
 }
 
-#update/install matlab-agentic-toolkit (new method: agenticToolkitInstaller.mltbx)
+#update/install matlab-agentic-toolkit (new method: simulink-agentic-toolkit.mltbx)
 export def "apps-update matlab-agentic-toolkit" [
 	--matlab-timeout: int = 15,
 	--interactive(-i),
@@ -4037,8 +4044,8 @@ export def "apps-update matlab-agentic-toolkit" [
 	let mcp_toolbox_tmp  = "/tmp/MATLABMCPServerToolbox.mltbx"
 	let mcp_releases_api = "https://api.github.com/repos/matlab/matlab-mcp-server/releases/latest"
 	let config_json      = ("~/.matlab/agentic-toolkits/config.json" | path expand)
-	let installer_url    = "https://github.com/matlab/simulink-agentic-toolkit/releases/latest/download/agenticToolkitInstaller.mltbx"
-	let installer_tmp    = "/tmp/agenticToolkitInstaller.mltbx"
+	let installer_url    = "https://github.com/matlab/simulink-agentic-toolkit/releases/latest/download/simulink-agentic-toolkit.mltbx"
+	let installer_tmp    = "/tmp/simulink-agentic-toolkit.mltbx"
 	let old_clone        = ("~/software/matlab-agentic-toolkit" | path expand)
 
 	# Agent settings files to manage (key: file name, value: mcp key style)
@@ -4063,7 +4070,7 @@ export def "apps-update matlab-agentic-toolkit" [
 	print (echo-g $"   → MATLAB root: ($matlab_root)")
 
 	# --- FR2: Download installer add-on and MCP toolbox ---
-	print (echo-c "\n⬇  Downloading agenticToolkitInstaller.mltbx..." "cyan")
+	print (echo-c "\n⬇  Downloading simulink-agentic-toolkit.mltbx..." "cyan")
 	try {
 		http get $installer_url | save --force $installer_tmp
 	} catch {
@@ -4227,7 +4234,7 @@ export def "apps-update matlab-agentic-toolkit" [
 					command: $mcp_binary
 					args: [
 						"--matlab-root", $active_root,
-						"--initialize-matlab-on-startup=true",
+						"--initialize-matlab-on-startup=false",
 						"--matlab-display-mode=nodesktop",
 						"--matlab-session-mode=auto",
 						"--disable-telemetry=true",
@@ -4264,7 +4271,7 @@ export def "apps-update matlab-agentic-toolkit" [
 					command: [
 						$mcp_binary,
 						"--matlab-root", $active_root,
-						"--initialize-matlab-on-startup=true",
+						"--initialize-matlab-on-startup=false",
 						"--matlab-display-mode=nodesktop",
 						"--matlab-session-mode=auto",
 						"--disable-telemetry=true",

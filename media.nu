@@ -163,7 +163,12 @@ export def "media repeat" [
 
 #cuda ffmpeg
 export def --wrapped my-ffmpeg [...rest] {
-  let ffmpeg = if (sys host | get name | str lowercase) == "windows" { "ffmpeg.exe" } else { ($env.HOME | path join "software" "nvidia" "ffmpeg" "ffmpeg") }
+  let ffmpeg = if (sys host | get name | str lowercase) == "windows" {
+    "ffmpeg.exe"
+  } else {
+    let custom = ($env.HOME | path join "software" "nvidia" "ffmpeg" "ffmpeg")
+    if ($custom | path exists) { $custom } else { "ffmpeg" }
+  }
   ^$ffmpeg -hwaccel cuda ...$rest
 }
 
