@@ -212,90 +212,10 @@ $env.HOST_GLYPH = (
   }
 )
 
-$env.PROMPT_COMMAND = {[
-  (if $env.LAST_EXIT_CODE == 0 or ($env.LAST_EXIT_CODE | is-empty) {#color
-    if TERMINUS_SUBLIME in $env {#in sublime-text
-      (ansi -e { fg: '#000000' bg: '#00ff00'})
-    } else {
-      (ansi -e { fg: '#000000' bg: '#00ff00' attr: b })
-    }
-   } else {#not in sublime-text
-    if TERMINUS_SUBLIME in $env {
-      (ansi -e { fg: '#ffffff' bg: '#ff0000'})
-    } else {
-      (ansi -e { fg: '#ffffff' bg: '#ff0000' attr: b })
-    }
-   }
-  )
-  (let git_branch = (if ($env.GIT_BRANCH? | default "" | is-not-empty) { [$"(char -u e0a0)" ($env.GIT_BRANCH)] | str join } else { "" });
-   let git_ahead = (if ($env.GIT_AHEAD? | default 0 | into int) > 0 { [$"(char -u f176)" ($env.GIT_AHEAD)] | str join } else { "" });
-   # GIT_BEHIND set by pre_prompt hook in config.nu (same pattern as GIT_AHEAD et al.)
-   let git_behind = (if ($env.GIT_BEHIND? | default 0 | into int) > 0 { [$"(char -u f175)" ($env.GIT_BEHIND)] | str join } else { "" });
-   let git_staged = (if ($env.GIT_STAGED? | default 0 | into int) > 0 { [$"(char -u f12f1)" ($env.GIT_STAGED)] | str join } else { "" });
-   let git_modified = (if ($env.GIT_MODIFIED? | default 0 | into int) > 0 { [$"(char -u eafc)" ($env.GIT_MODIFIED)] | str join } else { "" });
-   let git_deleted = (if ($env.GIT_DELETED? | default 0 | into int) > 0 { [$"(char -u f12f1)" ($env.GIT_DELETED)] | str join } else { "" });
-   let git_untracked = (if ($env.GIT_UNTRACKED? | default 0 | into int) > 0 { [$"(char -u f1238)" ($env.GIT_UNTRACKED)] | str join } else { "" });
-   let git_prompt = ([$git_branch $git_ahead $git_behind $git_staged $git_modified $git_deleted $git_untracked] | where ($it | is-not-empty) | str join "");
-   
-   if $env.PWD == $env.HOME {#in home, no expansion of prompt (left_prompt)
-    if ($git_prompt | is-empty) {#if no git directory or clean
-      [$"(char -u $env.CLOUD) (char -u $env.HOST_GLYPH) (char -u e0b3)" ($env.PWD_SIZE)] | str join
-    } else {#if git directory with changes
-      [$"(char -u $env.CLOUD) (char -u $env.HOST_GLYPH) (char -u e0b3)" ($env.PWD_SIZE) $git_prompt] | str join
-    }
-   } else {
-    let separator = (if ("autouse.nu" | path exists) { $"(char -u f120)" } else { $"(char -u e0b1)" });
-    if ($git_prompt | is-empty) {
-      [$"(char -u $env.CLOUD) (char -u $env.HOST_GLYPH) (char -u e0b3)" ($env.PWD_SIZE) $separator (left_prompt)] | str join
-    } else {
-      [$"(char -u $env.CLOUD) (char -u $env.HOST_GLYPH) (char -u e0b3)" ($env.PWD_SIZE) $git_prompt $separator (left_prompt)] | str join
-    }
-   }
-  )
-  (ansi reset)] | str join
-}
-
 $env.MY_ENV_VARS.NETWORK.status = true
 $env.MY_ENV_VARS.NETWORK.color = '#00ff00'
 
-##green over black
-$env.PROMPT_COMMAND_RIGHT = {||
-  if (term size).columns >= 80 {
-    let wp = (get-weather-prompt)
-    [(if TERMINUS_SUBLIME in $env {
-          (ansi -e { fg: $wp.color})
-      } else {
-          (ansi -e { fg: $wp.color attr: b})
-      })
-    $wp.weather
-    (ansi reset)
-    (ansi -e { fg: '#00ff00'})
-    (char -u e0b3)
-    $"(($env.CMD_DURATION_MS | into float) / 1000 | math round -p 3)s"
-    (ansi reset)]
-    | str join
-  }
-}
-
-$env.PROMPT_INDICATOR = {|| [
-  (if $env.LAST_EXIT_CODE == 0 or ($env.LAST_EXIT_CODE | is-empty) {
-    if TERMINUS_SUBLIME in $env {
-      (ansi -e { fg: '#00ff00'})
-    } else {
-      (ansi -e { fg: '#00ff00' attr: b })
-    }
-   } else {
-    if TERMINUS_SUBLIME in $env {
-      (ansi -e { fg: '#ff0000'})
-    } else {
-      (ansi -e { fg: '#ff0000' attr: b })
-    }
-   }
-  )
-  $"(char -u e0b0) "
-  (ansi reset)
-  ] | str join
-}
+# Prompt configuration moved to $env.config.prompt.{left,right,indicator} in config.nu and config_win.nu (Nushell 0.118.0+)
 
 $env.BROWSER = "lynx" #reader
 

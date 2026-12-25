@@ -425,6 +425,14 @@ export def _t-ui-visible-cols [
     }
 }
 
+# Custom `tui table --column-sizes` widths aligned with `t ui` columns.
+# Compact mode (`c`) retains leading indices 0..4 so widths remain aligned without relaunch.
+@category tui
+@example 'get t ui column sizes' { _t-ui-column-sizes } --result [6 "1fr" 15 10 9 8 8 11]
+export def _t-ui-column-sizes []: nothing -> list<any> {
+    [6 "1fr" 15 10 9 8 8 11]
+}
+
 # Toggle visibility of Up, Down, and Status columns and reset sort if sorting by a hidden column.
 @category tui
 export def _t-ui-toggle-cols [
@@ -782,7 +790,7 @@ export def _t-build-stats-ui [
     let title = if $kind == "full" { "Transmission Full Stats" } else { "Transmission Basic Stats" }
     $rows
     | tui label --titlebar $title
-    | tui table
+    | tui table --column-sizes [24 "1fr"]
     | tui button "Back (Enter/q)" {|| { action: quit } }
     | tui label --status "enter/q/esc: back to torrents"
 }
@@ -824,7 +832,7 @@ export def _t-build-add-form [
 }
 
 # Build keybindings help screen.
-def _t-build-help-ui []: nothing -> any {
+export def _t-build-help-ui []: nothing -> any {
     [
         { Key: "s" Action: "Cycle sort column (ID, Name, Done, Have, ETA, Up, Down, Status)" }
         { Key: "r" Action: "Reverse sort direction" }
@@ -841,7 +849,7 @@ def _t-build-help-ui []: nothing -> any {
         { Key: "q / esc" Action: "Quit" }
     ]
     | tui label --titlebar "Transmission TUI Help"
-    | tui table
+    | tui table --column-sizes [12 "1fr"]
     | tui button "Back" {|| { action: quit } }
     | tui label --status "enter/q/esc: back to torrents"
 }
@@ -934,13 +942,14 @@ export def _t-build-ui [
         { key: "?" label: "help" }
     ]
 
+    let col_sizes = _t-ui-column-sizes
     let base_ui = $initial_rows
         | tui label --titlebar $"Transmission \(($host):9091\)"
         | if $preview_mode == "off" {
-            tui table --id torrents --title "Torrents" --focus
+            tui table --id torrents --title "Torrents" --column-sizes $col_sizes --focus
         } else {
             tui split --sizes [65% 1fr] [
-                (tui table --id torrents --title "Torrents" --focus)
+                (tui table --id torrents --title "Torrents" --column-sizes $col_sizes --focus)
                 (tui preview --from torrents {|row| _t-preview-text $state_path $row --host $host })
             ]
         }
@@ -1559,7 +1568,7 @@ export def _obs-build-help-ui []: nothing -> any {
         { Key: "q / esc" Action: "Quit" }
     ]
     | tui label --titlebar "Obsidian TUI Help"
-    | tui table
+    | tui table --column-sizes [22 "1fr"]
     | tui button "Back" { || { action: quit } }
     | tui label --status "enter/q/esc: back to vault"
 }
@@ -1605,7 +1614,7 @@ export def _obs-build-ui [
         (tui table --id folders --title "Folders" --columns [Folder] --focus=($focus_target == "folders"))
         (tui box "Notes" [
             $search_widget
-            (tui table --id notes --title "Notes" --from folders --columns [name modified] --focus=($focus_target == "notes") { |folder_row|
+            (tui table --id notes --title "Notes" --from folders --columns [name modified] --column-sizes ["1fr" 16] --focus=($focus_target == "notes") { |folder_row|
                 let st = _tui-state-get $state_path { global: false, content_search: false, match_mode: "exact", search_query: "" }
                 let with_c = $st.content_search? | default false
                 let sq = $st.search_query? | default ""
@@ -1875,6 +1884,27 @@ export def _h-tui-visible-cols [
     st: record        # `h tui` state record
 ]: nothing -> list<string> {
     _h-tui-sort-columns $task_type --hide-extra=($st.hide_extra_cols? | default false)
+}
+
+# Map active Habitica columns to custom `tui table --column-sizes` widths.
+@category tui
+@example 'todos column sizes' { _h-tui-column-sizes ["text" "tags" "due" "checklist"] } --result ["1fr" "20%" 11 9]
+export def _h-tui-column-sizes [
+    vis_cols: list<string> # Active display columns from `_h-tui-visible-cols`
+]: nothing -> list<any> {
+    let widths = {
+        text: "1fr"
+        tags: "20%"
+        due: 11
+        checklist: 9
+        dir: 5
+        counter: 11
+        frequency: 10
+        due_today: 9
+        completed: 9
+        streak: 6
+    }
+    $vis_cols | each {|c| $widths | get -o $c | default "1fr" }
 }
 
 # Resolve Habitica tag UUIDs into a comma-separated tag label string.
@@ -2605,7 +2635,7 @@ export def _h-build-help-ui []: nothing -> any {
         { Key: "q / esc" Action: "Quit" }
     ]
     | tui label --titlebar "Habitica TUI Help"
-    | tui table
+    | tui table --column-sizes [14 "1fr"]
     | tui button "Back" { || { action: quit } }
     | tui label --status "enter/q/esc: back to Habitica"
 }
@@ -2778,19 +2808,20 @@ export def _h-build-ui [
         { key: "?" label: "help" }
     ]
 
+    let col_sizes = _h-tui-column-sizes $vis_cols
     let split_sizes = if $preview_mode == "stats" { [55% 1fr] } else { [62% 1fr] }
     let base_ui = $initial_rows
         | tui label --titlebar "Habitica TUI"
         | if $preview_mode == "off" {
             tui box $tbl_title [
                 $search_widget
-                (tui table --id tasks --title $tbl_title --columns $vis_cols --focus=($focus_target == "tasks"))
+                (tui table --id tasks --title $tbl_title --columns $vis_cols --column-sizes $col_sizes --focus=($focus_target == "tasks"))
             ]
         } else {
             tui split --sizes $split_sizes [
                 (tui box $tbl_title [
                     $search_widget
-                    (tui table --id tasks --title $tbl_title --columns $vis_cols --focus=($focus_target == "tasks"))
+                    (tui table --id tasks --title $tbl_title --columns $vis_cols --column-sizes $col_sizes --focus=($focus_target == "tasks"))
                 ])
                 (tui preview --from tasks { |row| _h-tui-preview-text $state_path $row })
             ]
@@ -3253,7 +3284,7 @@ export def _skills-build-files-ui [
     $files
     | tui label --titlebar $"Skill Files: ($skill_name) · Enter/e: edit in ox · Esc/q: back"
     | tui split --sizes [45% 1fr] [
-        (tui table --id skill_files --title "Files" --columns [file size] --focus)
+        (tui table --id skill_files --title "Files" --columns [file size] --column-sizes ["1fr" 10] --focus)
         (tui preview --from skill_files { |r| try { open --raw $r.path | ansi strip } catch { "" } })
     ]
     | tui button --id btn_edit_file "Edit (e)" { |s| { action: submit, selected: { op: "edit_file", row: $s.values.skill_files?.row? } } }
@@ -3301,7 +3332,7 @@ export def _skills-build-help-ui []: nothing -> any {
         { Key: "q / esc" Action: "Quit" }
     ]
     | tui label --titlebar "Skills Browser Help"
-    | tui table
+    | tui table --column-sizes [14 "1fr"]
     | tui button "Back" { || { action: quit } }
     | tui label --status "enter/q/esc: back to skills"
 }
@@ -3335,7 +3366,7 @@ export def _skills-build-ui [
     | tui split --sizes [44% 1fr] [
         (tui box "Skills" [
             $search_widget
-            (tui table --id skills --title "Skills" --columns [name description] --focus=($focus_target == "skills"))
+            (tui table --id skills --title "Skills" --columns [name description] --column-sizes ["36%" "1fr"] --focus=($focus_target == "skills"))
         ])
         (tui preview --from skills { |row| _skills-preview-text $row })
     ]

@@ -390,9 +390,12 @@ export def exchange_rates [
       | upsert date (date now | format date "%Y.%m.%d %H:%M:%S")
     
     
-    open ([$env.MY_ENV_VARS.datasets exchange_rates.csv] | path join) 
-    | append $to_save 
-    | save -f ([$env.MY_ENV_VARS.datasets exchange_rates.csv] | path join)
+    let csv_path = [$env.MY_ENV_VARS.datasets exchange_rates.csv] | path join
+    open --raw $csv_path
+    | from csv --infer
+    | append $to_save
+    | collect
+    | save -f $csv_path
   }
   return $output
 }

@@ -45,6 +45,7 @@ $env.config.cursor_shape.emacs = "blink_line"
 $env.config.edit_mode = "emacs" # Editing mode: "emacs" (default), "vi", "helix" (v0.115.0+)
 $env.config.highlight_resolved_externals = true
 $env.config.table.missing_value_symbol = (char -u e374)
+# $env.config.auto_pairs.enable = true # Opt-in bracket/quote auto-pairing (Nushell 0.118.0+)
 # $env.config.max_last_result_size = 1024mb # Stores up to 1024mb of last REPL pipeline output in $ans.last (uncomment in v0.115.0+)
 
 #hooks
@@ -210,7 +211,7 @@ let hooks = {
             }
         },
         {|before, after| 
-            try {print (ls | sort-by -i type name | grid -ci name)}           
+            try { print (ls | sort-by -i type name | grid -ci name) } catch { $env.LAST_EXIT_CODE = 0 }
         },
         {|_, after|
             zoxide add -- $after
@@ -234,6 +235,77 @@ let hooks = {
   }
 
 $env.config.hooks = $hooks
+
+#prompt (Nushell 0.118.0+)
+$env.config.prompt.left = {|| [
+  (if ($env.LAST_EXIT_CODE? | default 0) == 0 {
+    if "TERMINUS_SUBLIME" in $env {
+      (ansi -e { fg: '#000000' bg: '#00ff00'})
+    } else {
+      (ansi -e { fg: '#000000' bg: '#00ff00' attr: b })
+    }
+  } else {
+    if "TERMINUS_SUBLIME" in $env {
+      (ansi -e { fg: '#ffffff' bg: '#ff0000'})
+    } else {
+      (ansi -e { fg: '#ffffff' bg: '#ff0000' attr: b })
+    }
+  })
+  (let git_prompt = (if ($env.GIT_STATUS? | default 0) > 0 { [$"(char -u e0a0)" ($env.GIT_STATUS)] | str join } else { "" });
+   if $env.PWD == $env.HOME {
+    if ($git_prompt | is-empty) {
+      [$"(char -u ($env.CLOUD? | default 'f17a')) (char -u ($env.HOST_GLYPH? | default 'f2c0')) (char -u e0b3)" ($env.PWD_SIZE? | default "")] | str join
+    } else {
+      [$"(char -u ($env.CLOUD? | default 'f17a')) (char -u ($env.HOST_GLYPH? | default 'f2c0')) (char -u e0b3)" ($env.PWD_SIZE? | default "") $git_prompt] | str join
+    }
+   } else {
+    let separator = (if ("autouse.nu" | path exists) { $"(char -u f120)" } else { $"(char -u e0b1)" });
+    if ($git_prompt | is-empty) {
+      [$"(char -u ($env.CLOUD? | default 'f17a')) (char -u ($env.HOST_GLYPH? | default 'f2c0')) (char -u e0b3)" ($env.PWD_SIZE? | default "") $separator (left_prompt)] | str join
+    } else {
+      [$"(char -u ($env.CLOUD? | default 'f17a')) (char -u ($env.HOST_GLYPH? | default 'f2c0')) (char -u e0b3)" ($env.PWD_SIZE? | default "") $git_prompt $separator (left_prompt)] | str join
+    }
+   }
+  )
+  (ansi reset)] | str join
+}
+
+$env.config.prompt.right = {||
+  if (try { (term size).columns } catch { 0 }) >= 80 {
+    let wp = (get-weather-prompt)
+    [(if "TERMINUS_SUBLIME" in $env {
+        (ansi -e { fg: $wp.color})
+      } else {
+        (ansi -e { fg: $wp.color attr: b})
+      })
+    $wp.weather
+    (ansi reset)
+    (ansi -e { fg: '#00ff00'})
+    (char -u e0b3)
+    $"(($env.CMD_DURATION_MS? | default 0 | into float) / 1000 | math round -p 3)s"
+    (ansi reset)]
+    | str join
+  } else { "" }
+}
+
+$env.config.prompt.indicator = {|| [
+  (if ($env.LAST_EXIT_CODE? | default 0) == 0 {
+    if "TERMINUS_SUBLIME" in $env {
+      (ansi -e { fg: '#00ff00'})
+    } else {
+      (ansi -e { fg: '#00ff00' attr: b })
+    }
+  } else {
+    if "TERMINUS_SUBLIME" in $env {
+      (ansi -e { fg: '#ff0000'})
+    } else {
+      (ansi -e { fg: '#ff0000' attr: b })
+    }
+  })
+  $"(char -u e0b0) "
+  (ansi reset)
+  ] | str join
+}
 
 #menus
 let new_menus_names = ["alias_menu" "my_history_menu"]

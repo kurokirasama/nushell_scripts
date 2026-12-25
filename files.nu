@@ -610,7 +610,7 @@ export def open-analytics [file?] {
   | find -v "#" 
   | drop nth 0 
   | str join "\n" 
-  | from csv 
+  | from csv --infer
 }
 
 #delete empty google analytics csv files

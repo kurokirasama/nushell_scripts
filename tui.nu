@@ -228,6 +228,27 @@ export def _monitor-plain [
     }
 }
 
+# Resolve effective `tui table --column-sizes` for `monitor`, defaulting `[key value]` records to `[24 "1fr"]`.
+@category tui
+@example 'default kv sizes' { _monitor-column-sizes [{ key: "a", value: 1 }] [] } --result [24 "1fr"]
+export def _monitor-column-sizes [
+    initial_rows: list<any> # Normalized monitor rows
+    column_sizes: list<any> # Explicit --column-sizes override
+]: nothing -> list<any> {
+    if ($column_sizes | is-not-empty) {
+        $column_sizes
+    } else if ($initial_rows | is-not-empty) {
+        let first_row = $initial_rows | first
+        if (($first_row | describe --detailed | get type) == "record") and (($first_row | columns) == ["key" "value"]) {
+            [24 "1fr"]
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+}
+
 # Build the interactive monitor TUI pipeline (exposed for headless `tui debug` testing).
 export def _monitor-build-tui [
     cmd: closure
@@ -235,7 +256,9 @@ export def _monitor-build-tui [
     interval: duration
     state_path: path
     initial_rows: list<any>
+    --column-sizes (-w): list<any> = [] # Optional column widths matching `tui table --column-sizes`
 ]: nothing -> any {
+    let eff_sizes = _monitor-column-sizes $initial_rows $column_sizes
     let legend = _tui-key-help [
         { key: "p" label: "pause" }
         { key: "r" label: "refresh" }
@@ -243,7 +266,7 @@ export def _monitor-build-tui [
     ]
     $initial_rows
     | tui label --titlebar $"monitor · every ($interval)"
-    | tui table
+    | tui table --column-sizes $eff_sizes
     | tui label --status {|_|
         let st = _tui-state-get $state_path { paused: false, count: 1 }
         let badge = if $st.paused { "PAUSED" } else { "LIVE" }
@@ -270,6 +293,7 @@ export def monitor [
     until?: closure                    # Optional condition closure; loop continues while true
     --time (-t): duration = 5sec       # Refresh interval
     --plain (-p)                       # Force plain clear/print loop instead of TUI
+    --column-sizes (-w): list<any> = [] # Optional column widths for `tui table --column-sizes`
     --stdin-tty: oneof<bool, nothing>  # Optional override for stdin TTY status (for testing)
     --stdout-tty: oneof<bool, nothing> # Optional override for stdout TTY status (for testing)
 ]: nothing -> nothing {
@@ -287,7 +311,7 @@ export def monitor [
         let initial_rows = _monitor-rows $first_res
         _tui-state-set $state_path { paused: false, count: 1, last_rows: $initial_rows } | ignore
 
-        (_monitor-build-tui $cmd $cnd $time $state_path $initial_rows)
+        (_monitor-build-tui $cmd $cnd $time $state_path $initial_rows --column-sizes $column_sizes)
         | tui run --refresh $time {||
             let st = _tui-state-get $state_path { paused: false }
             if $st.paused {

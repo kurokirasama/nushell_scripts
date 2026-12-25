@@ -1649,7 +1649,9 @@ export def "ai batch-paper-analyser" [
   
   let classified_topics = google_ai $classification_user_prompt --system $classification_system_prompt -m $gemini_model_to_use -P $paid |  remove-code-blocks | from json
   
-  let classified_summaries = $summaries | join $classified_topics id
+  let summaries_j = $summaries | into string id
+  let topics_j = $classified_topics | into string id
+  let classified_summaries = $summaries_j | join $topics_j id
   
   # 4. Generate the expert bibliography review in a variable
   print (echo-g "generating expert review content...")

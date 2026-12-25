@@ -16,6 +16,7 @@ export def "t help" [] {
     { name: "t remove", description: "Remove a torrent from transmission" },
     { name: "t remove-delete", description: "Remove a torrent and delete downloaded data" },
     { name: "t remove-done", description: "Remove all finished torrents" },
+    { name: "t remove-name", description: "Remove torrents whose name matches a search term" },
     { name: "t start-all-torrents", description: "Start all torrent transfers" },
     { name: "t stop-all-torrents", description: "Stop all torrent transfers" },
   ]
@@ -140,60 +141,249 @@ export def "t info" [
   transmission-remote -t $id -n 'transmission:transmission' -i
 }
 
-#delete torrent from download queue without deleting files
-export def "t remove" [
-  ...ids    #list of ids
+# Strip ANSI and escape `[` so torrent names render literally in nu-rich markup.
+export def _t-safe-name [
+  name: string  # Torrent name or error text
 ] {
-  $ids 
-  | each {|id| 
-      transmission-remote -t $id -n 'transmission:transmission' --remove
-    }
+  $name | ansi strip | str replace --all "[" '\['
 }
 
-#delete torrent from download queue deleting files
-#Examples
-#t-removedelete 2 3 6 9
-#t list | some filter | t-removedelete
-export def "t remove-delete" [
-  ...ids    #list of ids or table
+# Normalize pipeline torrent rows, a single record, or scalar IDs into {id, name} targets.
+export def _t-targets [] {
+  let input = $in
+  let input_type = ($input | describe)
+  let is_collection = (
+    ($input_type | str starts-with "list") or ($input_type | str starts-with "table")
+  )
+  let items = if $is_collection {
+    $input
+  } else if $input_type == "nothing" {
+    []
+  } else {
+    [$input]
+  }
+  $items
+  | each {|item|
+    if (($item | describe) | str starts-with "record") {
+      let id = (
+        $item
+        | get -o ID
+        | default ""
+        | into string
+        | str trim
+        | str replace --all "*" ""
+      )
+      let name = (
+        $item
+        | get -o Name
+        | default ""
+        | into string
+      )
+      {id: $id, name: $name}
+    } else {
+      let id = (
+        $item
+        | into string
+        | str trim
+        | str replace --all "*" ""
+      )
+      {id: $id, name: ""}
+    }
+  }
+  | where id != ""
+}
+
+# Remove torrents with nu-rich feedback and return {removed, failed, total}.
+# Parameters:
+#   targets: normalized {id, name} records.
+#   --delete-data: pass -rad instead of --remove.
+export def _t-remove-targets [
+  targets: list<record>  # Normalized {id, name} targets
+  --delete-data          # Delete downloaded data (-rad)
+] {
+  if ($targets | is-empty) {
+    try {
+      rich print "[dim]No torrents to remove.[/]"
+    } catch {
+      print (echo-r "No torrents to remove.")
+    }
+    return {removed: 0, failed: 0, total: 0}
+  }
+
+  let action = if $delete_data { "-rad" } else { "--remove" }
+  let total = ($targets | length)
+  mut removed = 0
+  mut failed = 0
+
+  try { print (rich rule "Removing Transmission Torrents" --style "bold cyan") } catch { }
+
+  for $target in $targets {
+    let label = if (($target.name | default "" | is-empty)) {
+      $"#($target.id)"
+    } else {
+      $target.name
+    }
+
+    let res = try {
+      do {
+        transmission-remote -t $target.id -n 'transmission:transmission' $action
+      } | complete
+    } catch {|err|
+      {stdout: "", stderr: $err.msg, exit_code: 1}
+    }
+
+    if $res.exit_code == 0 {
+      $removed = $removed + 1
+      let safe_label = (_t-safe-name $label)
+      try {
+        rich print $"  [bold green]✓[/] [bold]($safe_label)[/]"
+      } catch {
+        print (echo-g $"✓ ($label)")
+      }
+    } else {
+      $failed = $failed + 1
+      let err_stderr = ($res.stderr | default "" | str trim)
+      let err_stdout = ($res.stdout | default "" | str trim)
+      let err_msg = if ($err_stderr | is-not-empty) {
+        $err_stderr
+      } else if ($err_stdout | is-not-empty) {
+        $err_stdout
+      } else {
+        $"exit code ($res.exit_code)"
+      }
+      let safe_label = (_t-safe-name $label)
+      let safe_error = (_t-safe-name $err_msg)
+      try {
+        rich print $"  [bold red]✗ Failed:[/] ($safe_label) - ($safe_error)"
+      } catch {
+        print (echo-r $"FAILED: ($label) - ($err_msg)")
+      }
+    }
+  }
+
+  let final_removed = $removed
+  let final_failed = $failed
+
+  if $final_failed > 0 {
+    let summary = $"Removed ($final_removed)/($total) torrents.\n($final_failed) failed."
+    try {
+      print ($summary | rich panel --title "Transmission Torrents Result" --box rounded --border-style red)
+    } catch {
+      print (echo-r $summary)
+    }
+  } else {
+    let summary = $"All ($total) torrent\(s\) removed."
+    try {
+      print ($summary | rich panel --title "Transmission Torrents Complete" --box rounded --border-style green)
+    } catch {
+      print (echo-g $summary)
+    }
+  }
+
+  {removed: $final_removed, failed: $final_failed, total: $total}
+}
+
+# Remove torrents from the Transmission queue without deleting files.
+# Parameters:
+#   ...ids: positional torrent IDs or pipeline rows from `t list`.
+# Example: t remove 1 2; t list | where Status =~ Seeding | t remove
+export def "t remove" [
+  ...ids    #list of ids or pipeline rows
 ] {
   let t = $in
-  if ($ids | is-empty) {
+  let raw = if ($ids | is-not-empty) {
+    $ids
+  } else if ($t | is-not-empty) {
     $t
-    | each {|id| 
-        transmission-remote -t ($id.ID | str replace "*" "") -n 'transmission:transmission' -rad
-      }
   } else {
-    $ids 
-    | each {|id| 
-        transmission-remote -t ($id | str replace "*" "") -n 'transmission:transmission' -rad
-      }
+    []
   }
+  let targets = if ($raw | is-empty) { [] } else { ($raw | _t-targets) }
+  if ($targets | is-empty) {
+    try {
+      rich print "[dim]No torrents selected to remove.[/]"
+    } catch {
+      print (echo-r "No torrents selected to remove.")
+    }
+    return {removed: 0, failed: 0, total: 0}
+  }
+  _t-remove-targets $targets
 }
 
-#delete finished torrent from download queue without deleting files
-export def "t remove-done" [] {
-  t list 
-  | drop 1 
-  | where ETA like Done 
-  | where Done == "100%"
-  | get ID 
-  | each {|id|
-      transmission-remote  -t ($id | str replace "*" "") -n 'transmission:transmission' --remove
-    } 
-}
-
-#delete torrent from download queue that match a search without deleting files
-export def "t remove-name" [
-  search  #search term
+# Remove torrents from the Transmission queue and delete downloaded data.
+# Parameters:
+#   ...ids: positional torrent IDs or pipeline rows from `t list`.
+# Example: t remove-delete 2 3 6 9; t list | where Done == "100%" | t remove-delete
+export def "t remove-delete" [
+  ...ids    #list of ids or pipeline rows
 ] {
-  t list 
-  | drop 1 
-  | find -i $search 
-  | get ID 
-  | each {|id|
-      transmission-remote  -t $id -n 'transmission:transmission' --remove
-    } 
+  let t = $in
+  let raw = if ($ids | is-not-empty) {
+    $ids
+  } else if ($t | is-not-empty) {
+    $t
+  } else {
+    []
+  }
+  let targets = if ($raw | is-empty) { [] } else { ($raw | _t-targets) }
+  if ($targets | is-empty) {
+    try {
+      rich print "[dim]No torrents selected to remove and delete.[/]"
+    } catch {
+      print (echo-r "No torrents selected to remove and delete.")
+    }
+    return {removed: 0, failed: 0, total: 0}
+  }
+  _t-remove-targets $targets --delete-data
+}
+
+# Remove all finished torrents from the queue without deleting files.
+# Returns {removed, failed, total} with a nu-rich summary.
+export def "t remove-done" [] {
+  let targets = (
+    t list
+    | where {|row| $row.Done == "100%" and $row.ETA == "Done"}
+    | _t-targets
+  )
+  if ($targets | is-empty) {
+    try {
+      rich print "[dim]No finished torrents found to remove.[/]"
+    } catch {
+      print (echo-r "No finished torrents found to remove.")
+    }
+    return {removed: 0, failed: 0, total: 0}
+  }
+  _t-remove-targets $targets
+}
+
+# Remove torrents whose Name contains a case-insensitive search term.
+# Parameters:
+#   search: non-empty substring matched against ANSI-stripped torrent names.
+# Returns {removed, failed, total} with a nu-rich summary.
+export def "t remove-name" [
+  search    #search term
+] {
+  if ($search | str trim | is-empty) {
+    return-error "Search term cannot be empty."
+  }
+  let needle = ($search | ansi strip | str lowercase)
+  let targets = (
+    t list
+    | where {|row|
+      (($row.Name? | default "" | ansi strip | str lowercase) | str contains $needle)
+    }
+    | _t-targets
+  )
+  if ($targets | is-empty) {
+    let safe_search = (_t-safe-name $search)
+    try {
+      rich print $"[dim]No torrents matching \"($safe_search)\" found to remove.[/]"
+    } catch {
+      print (echo-r $"No torrents matching \"($search)\" found to remove.")
+    }
+    return {removed: 0, failed: 0, total: 0}
+  }
+  _t-remove-targets $targets
 }
 
 #start a torrent from download queue

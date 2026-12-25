@@ -1956,6 +1956,7 @@ export def "apps-update yandex" [] {
     sudo gdebi -n yandex-disk_latest_amd64.deb
     open $file
     | upsert date (date now | format date)
+    | collect
     | save -f $file
     return
   }
@@ -1970,8 +1971,9 @@ export def "apps-update yandex" [] {
 
   sudo gdebi -n yandex-disk_latest_amd64.deb 
 
-  open $file 
-  | upsert date (date now | format date) 
+  open $file
+  | upsert date (date now | format date)
+  | collect
   | save -f $file
 }
 

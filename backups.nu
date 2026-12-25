@@ -466,6 +466,39 @@ export def "ghostty restore" [--os: string = ""] {
   }
 }
 
+# Move legacy plugin credential files from plugins/ to the cliamp config root (cliamp v3 reads them there)
+export def cliamp-migrate-legacy-credentials [
+  --config-dir: string = "" # override cliamp config directory for testing
+]: nothing -> list<string> {
+  let cfg_dir = if ($config_dir | is-empty) {
+    $env.HOME | path join ".config" "cliamp"
+  } else {
+    $config_dir | path expand
+  }
+  let plugins_dir = ($cfg_dir | path join "plugins")
+  if not ($plugins_dir | path exists) {
+    return []
+  }
+
+  mut migrated = []
+  for file in (glob ($plugins_dir | path join "plugin_*_credentials.json") | sort) {
+    let dest = ($cfg_dir | path join ($file | path basename))
+    if ($dest | path exists) {
+      ^chmod 600 $dest
+      if ((open --raw $file) == (open --raw $dest)) {
+        rm -f $file
+      } else {
+        print (echo-y $"Warning: keeping existing ($dest); legacy credential left at ($file)")
+      }
+      continue
+    }
+    ^mv -f $file $dest
+    ^chmod 600 $dest
+    $migrated = ($migrated | append $dest)
+  }
+  $migrated
+}
+
 #backup cliamp settings (including v3 Wasm plugins and trust metadata)
 @category backup
 @search-terms cliamp backup
@@ -475,6 +508,7 @@ export def "cliamp-backup" [] {
   if not ($src_dir | path exists) {
     return-error $"cliamp config directory not found at ($src_dir)"
   }
+  cliamp-migrate-legacy-credentials | ignore
   let archive = ($backup_dir | path join "cliamp_config.7z")
   mkdir $backup_dir
   let staging = (mktemp -d -t cliamp_backup_XXXXXX)
@@ -513,6 +547,11 @@ export def "cliamp-restore" [--os: string = ""] {
     print (echo-g "✓ Restored cliamp configuration")
   } else {
     print (echo-y $"Notice: cliamp archive not found in ($backup_dir)")
+  }
+
+  let migrated = (cliamp-migrate-legacy-credentials)
+  if ($migrated | is-not-empty) {
+    print (echo-g $"✓ Migrated legacy cliamp plugin credentials: ($migrated | length)")
   }
 
   let plugins_dir = ($dest | path join "cliamp" "plugins")
@@ -1397,7 +1436,7 @@ export def perform-hyprland-restore [
                     let mf = ($user_plug | path join "manifest.json")
                     if ($mf | path exists) {
                         try {
-                            open $mf | upsert id $"($active_user).($plug)" | save -f $mf
+                            open $mf | upsert id $"($active_user).($plug)" | collect | save -f $mf
                         } catch {}
                     }
                 }
