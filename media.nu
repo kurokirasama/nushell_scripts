@@ -602,7 +602,7 @@ export def "media remove-audio" [
   if $notify {"summary finished!" | tasker send-notification}
 }
 
-#cut segment of video file
+#cut segment of video file (supports embedded tracks or --subtitle-file external subtitles)
 export def "media cut-video" [
   file                     #video file name
   SEGSTART                 #timestamp of the start of the segment (hh:mm:ss)
@@ -613,6 +613,7 @@ export def "media cut-video" [
   --reencode(-r)           #reencode video
   --audio-track: int       #audio stream index to include (0-based)
   --subtitle-track: int    #subtitle stream index to include (0-based)
+  --subtitle-file: string  #external subtitle file to embed (optional)
 ] {
   let ext = $file | path parse | get extension
   let name = $file | path parse | get stem
@@ -621,31 +622,72 @@ export def "media cut-video" [
 
   mut audio_idx = $audio_track
   mut sub_idx = $subtitle_track
-  if ($audio_idx | is-empty) or ($sub_idx | is-empty) {
-    let info = media video-info $file
-    if ($audio_idx | is-empty) { $audio_idx = resolve-audio-track $info null }
-    if ($sub_idx | is-empty) { $sub_idx = resolve-subtitle-track $info null }
+  mut sub_file = $subtitle_file
+  let needs_audio = ($audio_idx | is-empty)
+  let needs_sub = ($sub_idx == null) and ($sub_file == null)
+  let info = if $needs_audio or $needs_sub { media video-info $file } else { {streams: []} }
+  if $needs_audio { $audio_idx = resolve-audio-track $info null }
+
+  let selection = (resolve-subtitle-selection $file $info $sub_idx $sub_file)
+  if ($selection == null) {
+    $sub_idx = null
+    $sub_file = null
+  } else if ($selection.kind == "external") {
+    $sub_idx = null
+    $sub_file = $selection.path
+  } else {
+    $sub_idx = $selection.index
+    $sub_file = null
   }
 
-  let args = build-cut-args $file $SEGSTART $SEGEND $ofile $reencode $audio_idx $sub_idx
-  let fallback_args = build-cut-args $file $SEGSTART $SEGEND $ofile $reencode null null
+  let tmp_sub_dir = if ($sub_file != null) { mktemp -d } else { null }
+  mut sub_input = $sub_file
+  if ($sub_input != null) {
+    let sub_ext = ($sub_input | path parse | get extension | str lowercase)
+    let tmp_ext = if ($sub_ext in ["ass" "ssa"]) { "ass" } else { "srt" }
+    let tmp_codec = if ($tmp_ext == "ass") { "ass" } else { "srt" }
+    let trimmed_sub = ($tmp_sub_dir | path join $"subtitle.($tmp_ext)")
+    let sub_src = $sub_input
+    let trim_res = if ($sub_ext == "sub") {
+      (do {
+        ^ffmpeg -y -v error -f microdvd -i $sub_src -ss $SEGSTART -to $SEGEND -map 0:s:0 -c:s $tmp_codec $trimmed_sub
+      } | complete)
+    } else {
+      (do {
+        ^ffmpeg -y -v error -i $sub_src -ss $SEGSTART -to $SEGEND -map 0:s:0 -c:s $tmp_codec $trimmed_sub
+      } | complete)
+    }
+    if ($trim_res.exit_code == 0) and ($trimmed_sub | path exists) {
+      $sub_input = $trimmed_sub
+    } else {
+      print (echo-y "external subtitle could not be prepared; falling back without subtitle")
+      $sub_input = null
+    }
+  }
+
+  let args = build-cut-args $file $SEGSTART $SEGEND $ofile $reencode $audio_idx $sub_idx $sub_input
+  let fallback_args = build-cut-args $file $SEGSTART $SEGEND $ofile $reencode null null null
 
   try {
-    echo-g "trying myffmpeg..."
     try {
-      my-ffmpeg ...$args
+      echo-g "trying myffmpeg..."
+      try {
+        my-ffmpeg ...$args
+      } catch {
+        print (echo-y "requested track(s) not available; falling back to video-only")
+        my-ffmpeg ...$fallback_args
+      }
     } catch {
-      print (echo-y "requested track(s) not available; falling back to video-only")
-      my-ffmpeg ...$fallback_args
+      echo-r "trying ffmpeg..."
+      try {
+        ffmpeg ...$args
+      } catch {
+        print (echo-y "requested track(s) not available; falling back to video-only")
+        ffmpeg ...$fallback_args
+      }
     }
-  } catch {
-    echo-r "trying ffmpeg..."
-    try {
-      ffmpeg ...$args
-    } catch {
-      print (echo-y "requested track(s) not available; falling back to video-only")
-      ffmpeg ...$fallback_args
-    }
+  } finally {
+    if ($tmp_sub_dir != null) { rm -rf $tmp_sub_dir }
   }
   if $notify {"summary finished!" | tasker send-notification}
 }
@@ -659,10 +701,14 @@ def build-cut-args [
   reencode: bool
   audio_idx: any
   sub_idx: any
+  sub_file: any
 ] {
   # Seek before -i (input-side): output-side -ss/-to with stream copy drops
   # B-frame video packets entirely, producing audio-only cuts.
   mut args = ["-ss", $start, "-to", $end, "-i", $file]
+  if ($sub_file | is-not-empty) {
+    $args = ($args | append ["-i", $sub_file])
+  }
   # Map the first video by type: stream 0 is audio on some phone recordings.
   $args = ($args | append ["-map", "0:v:0"])
   if ($audio_idx | is-not-empty) {
@@ -671,15 +717,28 @@ def build-cut-args [
   if ($sub_idx | is-not-empty) {
     $args = ($args | append ["-map", $"0:($sub_idx)"])
   }
+  if ($sub_file | is-not-empty) {
+    $args = ($args | append ["-map", "1:s:0"])
+  }
   if not $reencode {
     $args = ($args | append ["-c:v", "copy"])
     if ($audio_idx | is-not-empty) { $args = ($args | append ["-c:a", "copy"]) }
     if ($sub_idx | is-not-empty) { $args = ($args | append ["-c:s", "copy"]) }
+    if ($sub_file | is-not-empty) {
+      let out_ext = ($ofile | path parse | get extension | str lowercase)
+      let sub_codec = if ($out_ext in ["mp4" "m4v" "mov"]) { "mov_text" } else { "copy" }
+      $args = ($args | append ["-c:s", $sub_codec])
+    }
+  } else if ($sub_file | is-not-empty) {
+    let out_ext = ($ofile | path parse | get extension | str lowercase)
+    if ($out_ext in ["mp4" "m4v" "mov"]) {
+      $args = ($args | append ["-c:s", "mov_text"])
+    }
   }
   $args | append ["-y", $ofile]
 }
 
-#split video file
+#split video file (supports embedded tracks or --subtitle-file external subtitles)
 export def "media split-video" [
   file                      #video file name
   --number_segments(-n):int #number of pieces to generate (takes precedence over -d)
@@ -688,10 +747,13 @@ export def "media split-video" [
   --notify                  #notify to android via join/tasker
   --audio-track: int        #audio stream index to include (0-based)
   --subtitle-track: int     #subtitle stream index to include (0-based)
+  --subtitle-file: string   #external subtitle file to embed (optional)
 ] {
   let info = media video-info $file
   let audio_idx = resolve-audio-track $info $audio_track
-  let sub_idx = resolve-subtitle-track $info $subtitle_track
+  let sub_selection = (resolve-subtitle-selection $file $info $subtitle_track $subtitle_file)
+  let sub_idx = if ($sub_selection == null) { null } else if ($sub_selection.kind == "embedded") { $sub_selection.index } else { null }
+  let sub_file = if ($sub_selection == null) { null } else if ($sub_selection.kind == "external") { $sub_selection.path } else { null }
 
   let full_length = $info
     | get format
@@ -725,13 +787,21 @@ def format-hhmmss [dur?: duration] {
     let segment_end = ($seg_end + ($it - 1) * $seg_duration + $delta) | format-hhmmss
 
     print (echo-g $"generating part ($it): ($segment_start) - ($segment_end)...")
-    media cut-video $file $segment_start $segment_end -a ($it | into string) --audio-track $audio_idx --subtitle-track $sub_idx
+    if ($sub_file != null) {
+      media cut-video $file $segment_start $segment_end -a ($it | into string) --audio-track $audio_idx --subtitle-file $sub_file
+    } else {
+      media cut-video $file $segment_start $segment_end -a ($it | into string) --audio-track $audio_idx --subtitle-track $sub_idx
+    }
   }
 
   let segment_start = (($n_segments - 1) * $seg_duration) | format-hhmmss
 
   print (echo-g $"generating part ($n_segments): ($segment_start) - ($full_hhmmss)...")
-  media cut-video $file $segment_start $full_hhmmss -a ($n_segments | into string) --audio-track $audio_idx --subtitle-track $sub_idx
+  if ($sub_file != null) {
+    media cut-video $file $segment_start $full_hhmmss -a ($n_segments | into string) --audio-track $audio_idx --subtitle-file $sub_file
+  } else {
+    media cut-video $file $segment_start $full_hhmmss -a ($n_segments | into string) --audio-track $audio_idx --subtitle-track $sub_idx
+  }
   if $notify {"video split finished!" | tasker send-notification}
 }
 
@@ -2495,6 +2565,82 @@ export def resolve-subtitle-track [info: record, subtitle_track: any = null] {
   let streams = get-subtitle-streams $info
   if ($streams | length) < 2 { return null }
   select-track $streams "Select subtitle track:"
+}
+
+const external_subtitle_extensions = ["srt" "ass" "ssa" "sub" "vtt"]
+
+# Return matching same-folder external subtitle paths for a video file.
+export def get-external-subtitle-files [file: string] {
+  let video_path = ($file | path expand)
+  let dir = ($video_path | path dirname)
+  if not ($dir | path exists) or (($dir | path type) != "dir") { return [] }
+  let video_stem = ($video_path | path parse | get stem | default "" | str lowercase)
+  if ($video_stem | is-empty) { return [] }
+  let entries = try { ls $dir | where type == file } catch { [] }
+  $entries
+  | each {|entry|
+      let parsed = ($entry.name | path parse)
+      let ext = ($parsed.extension? | default "" | str lowercase)
+      let stem = ($parsed.stem? | default "" | str lowercase)
+      let stem_ok = ($stem == $video_stem) or ($stem | str starts-with $"($video_stem).")
+      if (($ext in $external_subtitle_extensions) and $stem_ok) { $entry.name } else { null }
+    }
+  | compact
+  | sort
+}
+
+# Build unified embedded + external subtitle choices.
+export def build-subtitle-choices [info: record, external_files: list<string>] {
+  let embedded = (
+    build-stream-choice (get-subtitle-streams $info)
+    | each {|choice| {kind: "embedded", value: $choice.value, label: $choice.label} }
+  )
+  let external = (
+    $external_files
+    | each {|path|
+        let ext = ($path | path parse | get extension | default "" | str lowercase)
+        {kind: "external", value: $path, label: $"External: [.($ext)] ($path | path basename)"}
+      }
+  )
+  $embedded | append $external
+}
+
+# Resolve subtitle selection: explicit flags win, external files trigger the unified prompt.
+export def resolve-subtitle-selection [
+  file: string
+  info: record
+  subtitle_track: any = null
+  subtitle_file: any = null
+] {
+  if ($subtitle_track != null) and ($subtitle_file != null) {
+    return-error "Use either --subtitle-track or --subtitle-file, not both."
+  }
+  if ($subtitle_file != null) {
+    if not ($subtitle_file | path exists) or (($subtitle_file | path type) != "file") {
+      return-error $"External subtitle file not found: ($subtitle_file)"
+    }
+    return {kind: "external", path: $subtitle_file}
+  }
+  if ($subtitle_track != null) {
+    return {kind: "embedded", index: $subtitle_track}
+  }
+  let external_files = (get-external-subtitle-files $file)
+  if ($external_files | is-empty) {
+    let idx = (resolve-subtitle-track $info null)
+    if ($idx == null) { return null }
+    return {kind: "embedded", index: $idx}
+  }
+  let choices = (build-subtitle-choices $info $external_files)
+  let choice = (
+    $choices
+    | input list -fd label (echo-g "Select subtitle source:")
+  )
+  if ($choice | is-empty) { return null }
+  if ($choice.kind == "external") {
+    {kind: "external", path: $choice.value}
+  } else {
+    {kind: "embedded", index: $choice.value}
+  }
 }
 
 # Predefined values for `media scale-video` flag completions (const: parse-time).
