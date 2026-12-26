@@ -116,12 +116,154 @@ export def timg [
   }
 }
 
-#download subtitles via subliminal
+# Resolve output directory(ies) where subliminal will write subtitles.
+export def _subtitle-resolve-target-dirs [
+  file_pattern: string # Video path, directory, or glob passed to subtitle-downloader
+  rest: list<string>   # Remaining CLI arguments (honors -d, --directory, --directory=)
+  cwd?: string         # Optional working directory override for testing
+]: nothing -> list<string> {
+  let base_cwd = if ($cwd | default "" | str trim | is-not-empty) {
+    $cwd | path expand
+  } else {
+    $env.PWD | path expand
+  }
+
+  mut i = 0
+  let n = ($rest | length)
+  while $i < $n {
+    let arg = ($rest | get $i | into string)
+    if ($arg == "-d") or ($arg == "--directory") {
+      let next_val = ($rest | get --optional ($i + 1) | default "" | into string)
+      if ($next_val | is-not-empty) {
+        let out = if ($next_val | str starts-with "/") or ($next_val | str starts-with "~") {
+          $next_val | path expand
+        } else {
+          $base_cwd | path join $next_val | path expand
+        }
+        return [$out]
+      }
+    } else if ($arg | str starts-with "--directory=") {
+      let val = ($arg | str substring 12..)
+      if ($val | is-not-empty) {
+        let out = if ($val | str starts-with "/") or ($val | str starts-with "~") {
+          $val | path expand
+        } else {
+          $base_cwd | path join $val | path expand
+        }
+        return [$out]
+      }
+    }
+    $i = $i + 1
+  }
+
+  if ($file_pattern | str trim | is-empty) {
+    return [$base_cwd]
+  }
+  let candidate = if ($file_pattern | str starts-with "/") or ($file_pattern | str starts-with "~") {
+    $file_pattern
+  } else {
+    $base_cwd | path join $file_pattern
+  }
+  if ($candidate | path exists) {
+    if ($candidate | path type) == "dir" {
+      return [($candidate | path expand)]
+    }
+    return [($candidate | path dirname | path expand)]
+  }
+
+  let matches = try { glob $candidate } catch { [] }
+  let resolved_matches = if ($matches | is-not-empty) {
+    $matches
+  } else {
+    let pat_dir = ($candidate | path dirname)
+    let pat_base = ($candidate | path basename)
+    if ($pat_dir | path exists) and (($pat_dir | path type) == "dir") {
+      try {
+        ls $pat_dir
+        | where { |e|
+            let name = ($e.name | path basename)
+            if $pat_base == "*" {
+              true
+            } else if ($pat_base | str starts-with "*.") {
+              $name | str ends-with ($pat_base | str substring 1..)
+            } else {
+              $name == $pat_base
+            }
+          }
+        | get name
+      } catch { [] }
+    } else {
+      []
+    }
+  }
+
+  if ($resolved_matches | is-not-empty) {
+    return (
+      $resolved_matches
+      | each { |m|
+          if ($m | path type) == "dir" {
+            $m | path expand
+          } else {
+            $m | path dirname | path expand
+          }
+        }
+      | uniq
+    )
+  }
+
+  let fallback = ($candidate | path dirname)
+  if ($fallback | path exists) and (($fallback | path type) == "dir") {
+    [($fallback | path expand)]
+  } else {
+    [$base_cwd]
+  }
+}
+
+# Return true only if a create+unlink probe succeeds in dir (honors POSIX ACLs).
+export def _subtitle-check-dir-writable [
+  dir: string # Directory path to test for write access
+]: nothing -> bool {
+  if (not ($dir | path exists)) or (($dir | path type) != "dir") {
+    return false
+  }
+  let probe = $dir | path join $".subliminal-write-probe.($nu.pid)"
+  try {
+    "" | save --force $probe
+    rm --force $probe
+    true
+  } catch {
+    false
+  }
+}
+
+# Format an actionable PermissionError message with bidirectional setfacl repair instructions.
+export def _subtitle-format-permission-error [
+  dir: string   # Non-writable target directory
+  user?: string # Optional username override for deterministic testing
+]: nothing -> string {
+  let u = if ($user | default "" | str trim | is-not-empty) {
+    $user | str trim
+  } else {
+    $env.USER? | default "user"
+  }
+  $"Target directory is not writable: '($dir)'. Fix Transmission POSIX ACLs with:\n  sudo setfacl -R -m \"u:($u):rwx,u:transmission:rwx,g::rwx,m::rwx\" \"($dir)\"\n  sudo setfacl -R -d -m \"u:($u):rwx,u:transmission:rwx,g::rwx,m::rwx\" \"($dir)\"\nOr save subtitles elsewhere with: -d <writable_dir>"
+}
+
+#download subtitles via subliminal (pre-flight checks target directory writability)
 export def --wrapped subtitle-downloader [
   file_pattern:glob
   ...rest
   --language(-l):string = "es"
 ] {
+  let str_rest = ($rest | each { |x| $x | into string })
+  if (not ("-h" in $str_rest)) and (not ("--help" in $str_rest)) {
+    let target_dirs = _subtitle-resolve-target-dirs ($file_pattern | into string) $str_rest
+    for d in $target_dirs {
+      if not (_subtitle-check-dir-writable $d) {
+        return-error (_subtitle-format-permission-error $d)
+      }
+    }
+  }
   subliminal download -l $language -s $file_pattern ...$rest
 }
 
