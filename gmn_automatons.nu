@@ -21,6 +21,7 @@ const skills = [
 	"cron-iesubb-tesis-notebook-sync",
 	"cron-iesubb-tesis-videos",
 	"cron-iesubb-uploader",
+	"cron-iesubb-video-orchestrator",
 	"cron-manga-download-checker",
 	"cron-manga-page-padding",
 	"cron-mpro-seguro-updates",

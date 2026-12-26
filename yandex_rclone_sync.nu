@@ -4,6 +4,11 @@
 export const YDX_SENTINEL_FILE = "RCLONE_TEST"
 export const YDX_CRON_BEGIN = "# YANDEX-RCLONE-SYNC-BEGIN"
 export const YDX_CRON_END = "# YANDEX-RCLONE-SYNC-END"
+export const YDX_SYNC_DEFAULT_HOSTS = {
+  desktop: "host-desktop"
+  laptop1: "host-laptop-1"
+  laptop2: "host-laptop-2"
+}
 export const YDX_BUILTIN_EXCLUDES = [
   "- /.sync/**"
   "- /.sync"
@@ -839,6 +844,16 @@ def _ydx-run-sync [
           _ydx-update-snapshot-incremental $eff_local $workdir $snapshot_file | ignore
         } catch { |e|
           _ydx-append-log $log_file $"snapshot incremental update warning: ($e.msg)"
+        }
+      }
+      if ($remote | str contains ":") {
+        try {
+          let fresh_q = _ydx-fetch-quota $remote
+          if ($fresh_q.total_bytes? | default 0) > 0 {
+            _ydx-write-quota-cache $eff_state $fresh_q
+          }
+        } catch { |e|
+          _ydx-append-log $log_file $"quota cache refresh warning: ($e.msg)"
         }
       }
     }
@@ -2631,4 +2646,1374 @@ export def "ydx sync uninstall-cron" [
     }
   }
   { removed: $changed, dry_run: $dry_run }
+}
+
+# Resolve peer host alias-to-hostname mapping from explicit override, env, or sanitized fallback.
+export def _ydx-sync-hosts [
+  hosts?: any # Optional alias -> canonical hostname record override
+]: nothing -> record {
+  if ($hosts != null) and (($hosts | describe | str starts-with "record")) {
+    $hosts
+  } else {
+    $env.MY_ENV_VARS?.yandex_sync_hosts? | default $YDX_SYNC_DEFAULT_HOSTS
+  }
+}
+
+# Return peer host aliases excluding the current machine (matched by alias or canonical hostname).
+export def _ydx-peer-host-aliases [
+  current_hostname?: string # Optional hostname override for deterministic testing
+  --hosts: any = null       # Optional alias -> canonical hostname map override
+]: nothing -> list<string> {
+  let eff_hosts = _ydx-sync-hosts $hosts
+  let cur = if ($current_hostname | is-not-empty) {
+    $current_hostname | str trim | str lowercase
+  } else {
+    try { sys host | get hostname | str trim | str lowercase } catch { "" }
+  }
+  $eff_hosts | columns | where { |alias|
+    let canon = ($eff_hosts | get $alias | into string | str trim | str lowercase)
+    ($canon != $cur) and (($alias | str trim | str lowercase) != $cur)
+  }
+}
+
+# Dynamic parameter completer for `ydx sync here <host>` (Nushell 0.116+ token record signature).
+def _ydx-complete-peer-hosts [token: record]: nothing -> list<string> {
+  _ydx-peer-host-aliases
+}
+
+# Resolve target peer host records for `ydx sync here`.
+export def _ydx-resolve-here-targets [
+  host: string               # Requested alias or canonical hostname ("" uses default)
+  current_hostname: string   # Current machine hostname
+  --all                      # Target every peer machine except current
+  --local-only               # Upload only (return empty target list)
+  --hosts: any = null        # Optional alias -> canonical hostname map override
+  --default-host: string = "" # Optional preferred default alias override
+]: nothing -> list<record<alias: string, hostname: string>> {
+  if $local_only {
+    return []
+  }
+  let eff_hosts = _ydx-sync-hosts $hosts
+  let cur = $current_hostname | str trim | str lowercase
+  let peer_aliases = _ydx-peer-host-aliases $current_hostname --hosts $eff_hosts
+  if ($peer_aliases | is-empty) {
+    return-error "No peer machines available to target."
+  }
+
+  if $all {
+    return ($peer_aliases | each { |a| { alias: $a, hostname: ($eff_hosts | get $a | into string) } })
+  }
+
+  let req = $host | str trim
+  if ($req | is-empty) {
+    let pref = if ($default_host | str trim | is-not-empty) {
+      $default_host | str trim
+    } else if ($env.MY_ENV_VARS?.yandex_sync_default_host? | default "" | is-not-empty) {
+      $env.MY_ENV_VARS.yandex_sync_default_host
+    } else if ("desktop" in $peer_aliases) {
+      "desktop"
+    } else {
+      $peer_aliases | first
+    }
+    let chosen = if ($pref in $peer_aliases) { $pref } else { $peer_aliases | first }
+    return [{ alias: $chosen, hostname: ($eff_hosts | get $chosen | into string) }]
+  }
+
+  let req_low = $req | str lowercase
+  let matched = $eff_hosts | columns | where { |a|
+    let canon = ($eff_hosts | get $a | into string | str trim | str lowercase)
+    (($a | str trim | str lowercase) == $req_low) or ($canon == $req_low)
+  }
+  if ($matched | is-empty) {
+    let known = $eff_hosts | columns | str join ", "
+    return-error $"Unknown peer host '($req)'. Known aliases: [($known)]."
+  }
+  let alias = $matched | first
+  let canon = $eff_hosts | get $alias | into string
+  if (($canon | str trim | str lowercase) == $cur) or (($alias | str trim | str lowercase) == $cur) {
+    let choices = $peer_aliases | str join ", "
+    return-error $"Cannot target the current host '($req)'. Choose one of: [($choices)]."
+  }
+  [{ alias: $alias, hostname: $canon }]
+}
+
+# Resolve a peer host IP from ips.json (prefers internal, falls back to external).
+export def _ydx-resolve-host-ip [
+  hostname: string # Canonical hostname key in ips.json
+  ips_path: string # Path to ips.json
+]: nothing -> string {
+  let eff_path = $ips_path | path expand
+  if not ($eff_path | path exists) {
+    return-error $"Host IP inventory not found at '($eff_path)'."
+  }
+  let ips = try { open $eff_path } catch { |e|
+    return-error $"Failed to read '($eff_path)': ($e.msg)"
+  }
+  let entry = $ips | get --optional $hostname
+  if $entry == null {
+    return-error $"No IP entry for host '($hostname)' in '($eff_path)'."
+  }
+  let internal = $entry.internal? | default "" | into string | str trim
+  if ($internal | is-not-empty) {
+    return $internal
+  }
+  let external = $entry.external? | default "" | into string | str trim
+  if ($external | is-not-empty) {
+    return $external
+  }
+  return-error $"Host '($hostname)' has neither internal nor external IP in '($eff_path)'."
+}
+
+# Validate and resolve a subfolder path relative to local_dir for `ydx sync here`.
+export def _ydx-resolve-here-dir [
+  target_dir: string # Directory to sync ("" defaults to $env.PWD)
+  local_dir: string  # Local Yandex.Disk sync root directory
+]: nothing -> record<abs_dir: string, rel_dir: string> {
+  let root = $local_dir | path expand | str trim --right --char "/"
+  let raw_target = if ($target_dir | str trim | is-empty) { $env.PWD } else { $target_dir }
+  let abs = $raw_target | path expand | str trim --right --char "/"
+  if not ($abs | path exists) {
+    return-error $"Target path does not exist: '($abs)'."
+  }
+  if ($abs | path type) != "dir" {
+    return-error $"Target path is not a directory: '($abs)'."
+  }
+  if $abs == $root {
+    return-error "Current directory is the sync root itself. Run 'ydx sync' for a full sync."
+  }
+  if not ($abs | str starts-with $"($root)/") {
+    return-error $"Directory '($abs)' is outside sync root '($root)'."
+  }
+  let rel = _ydx-normalize-rel-path $abs $root
+  { abs_dir: $abs, rel_dir: $rel }
+}
+
+# Build subfolder-scoped rclone filter rules by keeping unanchored built-in excludes and rebasing nested exclude-dirs.
+export def _ydx-build-folder-filters [
+  rel_dir: string            # Normalized relative folder under sync root
+  exclude_dirs: list<string> # Parsed exclude-dirs entries from config.cfg
+]: nothing -> string {
+  let clean_rel = $rel_dir | str trim --char "/"
+  let prefix = $"($clean_rel)/"
+
+  let unanchored = $YDX_BUILTIN_EXCLUDES | where { |rule|
+    not ($rule | str starts-with "- /")
+  }
+  let rebased = $exclude_dirs
+    | each { |entry| $entry | str trim | str trim --char "/" }
+    | where { |entry| $entry | str starts-with $prefix }
+    | each { |entry| $entry | str substring ($prefix | str length).. }
+    | where { |sub| $sub | is-not-empty }
+    | uniq
+    | sort
+    | each { |sub| $"- /($sub)/**" }
+
+  let lines = $unanchored | append $rebased
+  let body = $lines | str join (char nl)
+  $"($body)(char nl)"
+}
+
+# Build argument vector for folder-scoped two-way rclone bisync (harmonious with hourly bisync).
+export def _ydx-build-folder-rclone-args [
+  local_dir: string       # Local subfolder directory
+  remote_dst: string      # Remote subfolder spec (e.g. yandex:rel_dir or sandbox path)
+  filters_file: string    # Deterministic per-folder filters file path
+  workdir: string         # Bisync workdir holding subfolder *.path[12].lst listings
+  --resync                # Perform --resync --resync-mode newer
+  --dry-run               # Preview transfer without modifying files
+  --force                 # Bypass bisync safety checks
+  --max-delete: int = 100 # Delete limit percentage (100 permits small-folder deletions)
+]: nothing -> list<string> {
+  mut args = [
+    "bisync"
+    $local_dir
+    $remote_dst
+    "--workdir" $workdir
+    "--filters-file" $filters_file
+    "--compare" "size,modtime"
+    "--ignore-listing-checksum"
+    "--conflict-resolve" "newer"
+    "--conflict-loser" "num"
+    "--conflict-suffix" "conflict"
+    "--max-delete" ($max_delete | into string)
+    "--resilient"
+    "--recover"
+    "--max-lock" "50m"
+    "--yandex-upload-wait" "2s"
+    "--no-update-dir-modtime"
+    "--skip-links"
+    "--checkers" "16"
+    "--transfers" "4"
+    "--tpslimit" "10"
+    "--tpslimit-burst" "20"
+    "--stats-one-line"
+  ]
+  if $resync {
+    $args = $args | append ["--resync" "--resync-mode" "newer"]
+  }
+  if $dry_run {
+    $args = $args | append "--dry-run"
+  }
+  if $force {
+    $args = $args | append "--force"
+  }
+  $args
+}
+
+# Shared Python helper preparing subfolder bisync workdir, main-listing seeding, and .md5 filters hash.
+def _ydx-here-prep-py []: nothing -> string {
+  r#'
+import glob, hashlib, json, os, re, shutil, sys, tempfile
+
+local_dir, remote_dst, rel_dir, flt_content, main_wd, here_wd, resync_s, dry_s = sys.argv[1:9]
+explicit_resync = resync_s.lower() == "true"
+dry_run = dry_s.lower() == "true"
+rel_clean = rel_dir.strip("/")
+local_clean = local_dir.rstrip("/")
+rem_clean = remote_dst if remote_dst.endswith(":") else remote_dst.rstrip("/")
+
+def sanitize(p):
+    return re.sub(r'[\\/:?"<>|* \t\r\n]', "_", p)
+
+def side_slug(p):
+    if (not p.startswith("/")) and (":" in p):
+        return sanitize(p)
+    return "local_" + sanitize(p)
+
+sub_base = f"{side_slug(local_clean)}..{side_slug(rem_clean)}"
+flt_name = f"filters_{hashlib.sha256(rel_clean.encode('utf-8')).hexdigest()[:16]}.txt"
+cur_md5 = hashlib.md5(flt_content.encode("utf-8")).hexdigest()
+
+temp_dir = ""
+if dry_run:
+    temp_dir = tempfile.mkdtemp(prefix="ydx-here-dry-")
+    work_wd = temp_dir
+    for name in [sub_base + ".path1.lst", sub_base + ".path2.lst", flt_name, flt_name + ".md5"]:
+        src = os.path.join(here_wd, name)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(work_wd, name))
+else:
+    os.makedirs(here_wd, exist_ok=True)
+    work_wd = here_wd
+
+flt_path = os.path.join(work_wd, flt_name)
+md5_path = flt_path + ".md5"
+sub_p1 = os.path.join(work_wd, sub_base + ".path1.lst")
+sub_p2 = os.path.join(work_wd, sub_base + ".path2.lst")
+
+def write_atomic(path, data_bytes):
+    tmp_p = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_p, "wb") as fh:
+        fh.write(data_bytes)
+    os.replace(tmp_p, path)
+
+def has_entries(path):
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return False
+    if not lines or not lines[0].startswith("# bisync listing v1"):
+        return False
+    return any(ln.strip() for ln in lines[1:])
+
+def clear_md5():
+    if os.path.exists(md5_path):
+        os.remove(md5_path)
+
+if explicit_resync:
+    write_atomic(flt_path, flt_content.encode("utf-8"))
+    clear_md5()
+    print(json.dumps({"workdir": work_wd, "filters_file": flt_path, "needs_resync": True, "source": "explicit_resync", "temp_dir": temp_dir, "sub_base": sub_base}))
+    sys.exit(0)
+
+sub_valid = has_entries(sub_p1) and has_entries(sub_p2)
+sub_mtime = min(os.path.getmtime(sub_p1), os.path.getmtime(sub_p2)) if sub_valid else -1.0
+
+local_root = local_clean
+if local_clean.endswith("/" + rel_clean):
+    local_root = local_clean[:-(len(rel_clean) + 1)]
+root_prefix = side_slug(local_root) + ".."
+
+candidates = []
+if os.path.isdir(main_wd):
+    for p1 in glob.glob(os.path.join(main_wd, "*.path1.lst")):
+        bn = os.path.basename(p1)
+        if not bn.endswith(".path1.lst"):
+            continue
+        base = bn[:-len(".path1.lst")]
+        p2 = os.path.join(main_wd, base + ".path2.lst")
+        if has_entries(p1) and has_entries(p2):
+            mt = min(os.path.getmtime(p1), os.path.getmtime(p2))
+            pref = 1 if base.startswith(root_prefix) else 0
+            candidates.append((pref, mt, p1, p2))
+
+candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+main_pair = candidates[0] if candidates else None
+
+if main_pair is not None and (not sub_valid or main_pair[1] > sub_mtime):
+    _, _, mp1, mp2 = main_pair
+    line_re = re.compile(r'^(.*? )(".*")$')
+    prefix = rel_clean + "/"
+    def extract(src_path):
+        with open(src_path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        hdr = lines[0]
+        entries = []
+        for ln in lines[1:]:
+            if not ln.strip():
+                continue
+            m = line_re.match(ln)
+            if not m:
+                continue
+            try:
+                p = json.loads(m.group(2))
+            except ValueError:
+                continue
+            if p.startswith(prefix):
+                sub_p = p[len(prefix):]
+                entries.append(m.group(1) + json.dumps(sub_p, ensure_ascii=False))
+        return hdr, entries
+    h1, p1_entries = extract(mp1)
+    h2, p2_entries = extract(mp2)
+    if len(p1_entries) > 0 and len(p2_entries) > 0:
+        write_atomic(sub_p1, ("\n".join([h1] + p1_entries) + "\n").encode("utf-8"))
+        write_atomic(sub_p2, ("\n".join([h2] + p2_entries) + "\n").encode("utf-8"))
+        write_atomic(flt_path, flt_content.encode("utf-8"))
+        write_atomic(md5_path, cur_md5.encode("ascii"))
+        print(json.dumps({"workdir": work_wd, "filters_file": flt_path, "needs_resync": False, "source": "seeded_from_main", "temp_dir": temp_dir, "sub_base": sub_base}))
+        sys.exit(0)
+    write_atomic(flt_path, flt_content.encode("utf-8"))
+    clear_md5()
+    print(json.dumps({"workdir": work_wd, "filters_file": flt_path, "needs_resync": True, "source": "new_subfolder_resync", "temp_dir": temp_dir, "sub_base": sub_base}))
+    sys.exit(0)
+
+if sub_valid:
+    old_md5 = ""
+    if os.path.exists(md5_path):
+        with open(md5_path, "r", encoding="utf-8") as fh:
+            old_md5 = fh.read().strip().lower()
+    write_atomic(flt_path, flt_content.encode("utf-8"))
+    if old_md5 == cur_md5:
+        print(json.dumps({"workdir": work_wd, "filters_file": flt_path, "needs_resync": False, "source": "existing_sub", "temp_dir": temp_dir, "sub_base": sub_base}))
+        sys.exit(0)
+    clear_md5()
+    print(json.dumps({"workdir": work_wd, "filters_file": flt_path, "needs_resync": True, "source": "filter_drift_resync", "temp_dir": temp_dir, "sub_base": sub_base}))
+    sys.exit(0)
+
+write_atomic(flt_path, flt_content.encode("utf-8"))
+clear_md5()
+print(json.dumps({"workdir": work_wd, "filters_file": flt_path, "needs_resync": True, "source": "initial_resync", "temp_dir": temp_dir, "sub_base": sub_base}))
+'#
+}
+
+# Prepare folder bisync workdir by seeding from main bisync-workdir when available and tracking filter MD5.
+export def _ydx-prepare-here-bisync [
+  local_dir: string       # Local subfolder path
+  remote_dst: string      # Remote subfolder spec
+  rel_dir: string         # Normalized relative subfolder path
+  filters_content: string # Scoped rclone filter file content
+  main_workdir: string    # Full-root bisync workdir
+  here_workdir: string    # Subfolder bisync workdir
+  --resync                # Force explicit --resync
+  --dry-run               # Isolate state in a temp directory without mutating here_workdir
+]: nothing -> record {
+  let py_script = _ydx-here-prep-py
+  let res = ^python3 -c $py_script $local_dir $remote_dst $rel_dir $filters_content $main_workdir $here_workdir ($resync | into string) ($dry_run | into string) | complete
+  if $res.exit_code != 0 {
+    let err_text = $res.stderr | str trim
+    return-error $"Failed to prepare subfolder bisync state for '($rel_dir)': ($err_text)"
+  }
+  $res.stdout | from json
+}
+
+# Build a self-contained Nushell script executed on peer hosts over SSH for two-way folder rclone bisync.
+export def _ydx-build-remote-bisync-script [
+  rel_dir: string         # Normalized relative folder path under sync root
+  remote: string          # Remote spec (e.g. yandex:)
+  filters_content: string # Scoped rclone filter file content
+  --resync                # Force --resync --resync-mode newer on peer
+  --dry-run               # Preview peer bisync without modifying files or listings
+  --force                 # Bypass active remote sync.lock and bisync safety checks
+]: nothing -> string {
+  let rel_q = $rel_dir | to json
+  let rem_src_q = (_ydx-remote-join $remote $rel_dir) | to json
+  let flt_q = $filters_content | to json
+  let prep_q = (_ydx-here-prep-py) | to json
+  let resync_flag = if $resync { 'true' } else { 'false' }
+  let dry_flag = if $dry_run { 'true' } else { 'false' }
+  let force_flag = if $force { 'true' } else { 'false' }
+
+  [
+    $"let rel_dir = ($rel_q)"
+    $"let remote_src = ($rem_src_q)"
+    $"let filters_content = ($flt_q)"
+    $"let prep_py = ($prep_q)"
+    $"let resync_flag = ($resync_flag)"
+    $"let dry_run = ($dry_flag)"
+    $"let force = ($force_flag)"
+    'let extra_bins = [($env.HOME | path join ".cargo" "bin") "/usr/local/bin"]'
+    'let eff_path = ($extra_bins | append $env.PATH | uniq)'
+    'let local_root = ($env.HOME | path join "Yandex.Disk")'
+    'let dest_dir = ($local_root | path join $rel_dir)'
+    'let xdg = ($env.XDG_STATE_HOME? | default "")'
+    'let state_base = if ($xdg | is-not-empty) { $xdg } else { $env.HOME | path join ".local" "state" }'
+    'let state_dir = ($state_base | path join "ydx-rclone-sync")'
+    'let main_workdir = ($state_dir | path join "bisync-workdir")'
+    'let here_workdir = ($state_dir | path join "here-bisync-workdir")'
+    'let lock_file = ($state_dir | path join "sync.lock")'
+    'if (not $force) and ($lock_file | path exists) {'
+    '  let raw_pid = (try { open --raw $lock_file | str trim } catch { "" })'
+    '  let pid = (try { $raw_pid | into int } catch { -1 })'
+    '  if ($pid > 0) and (($"/proc/($pid)" | path exists)) {'
+    '    print ({ ok: false, exit_code: 2, dest_dir: $dest_dir, stderr: $"remote sync.lock active for PID ($pid)" } | to json --raw)'
+    '    exit 2'
+    '  }'
+    '}'
+    'mkdir $state_dir'
+    '^chmod 700 $state_dir | complete | ignore'
+    'let tmp_lock = ($state_dir | path join $"sync.lock.tmp.($nu.pid)")'
+    'try {'
+    '  $"($nu.pid)(char nl)" | save --force $tmp_lock'
+    '  mv --force $tmp_lock $lock_file'
+    '  if (not $dry_run) and (not ($dest_dir | path exists)) { mkdir $dest_dir }'
+    '  if (not $dry_run) { mkdir $here_workdir }'
+    '  let prep_out = (^python3 -c $prep_py $dest_dir $remote_src $rel_dir $filters_content $main_workdir $here_workdir ($resync_flag | into string) ($dry_run | into string) | complete)'
+    '  if $prep_out.exit_code != 0 {'
+    '    print ({ ok: false, exit_code: $prep_out.exit_code, dest_dir: $dest_dir, stderr: ($prep_out.stderr | str trim) } | to json --raw)'
+    '    exit $prep_out.exit_code'
+    '  }'
+    '  let prep = ($prep_out.stdout | from json)'
+    '  try {'
+    '    if (not $dry_run) { with-env { PATH: $eff_path } { ^rclone mkdir $remote_src | complete | ignore } }'
+    '    let base_args = ["bisync" $dest_dir $remote_src "--workdir" $prep.workdir "--filters-file" $prep.filters_file "--compare" "size,modtime" "--ignore-listing-checksum" "--conflict-resolve" "newer" "--conflict-loser" "num" "--conflict-suffix" "conflict" "--max-delete" "100" "--resilient" "--recover" "--max-lock" "50m" "--yandex-upload-wait" "2s" "--no-update-dir-modtime" "--skip-links" "--checkers" "16" "--transfers" "4" "--tpslimit" "10" "--tpslimit-burst" "20" "--stats" "200ms" "--stats-one-line" "--stats-log-level" "NOTICE" "--use-json-log"]'
+    '    let r_args = if $prep.needs_resync { $base_args | append ["--resync" "--resync-mode" "newer"] } else { $base_args }'
+    '    let d_args = if $dry_run { $r_args | append "--dry-run" } else { $r_args }'
+    '    let args = if $force { $d_args | append "--force" } else { $d_args }'
+    '    let rc_code = (with-env { PATH: $eff_path } { try { ^rclone ...$args o> /dev/null; 0 } catch { $env.LAST_EXIT_CODE? | default 1 } })'
+    '    print ({ ok: ($rc_code == 0), exit_code: $rc_code, dest_dir: $dest_dir, resync: $prep.needs_resync, source: $prep.source } | to json --raw)'
+    '    if $rc_code != 0 { exit $rc_code }'
+    '  } finally {'
+    '    if ($prep.temp_dir | is-not-empty) and ($prep.temp_dir | path exists) { rm -rf $prep.temp_dir }'
+    '  }'
+    '} finally {'
+    '  let cur_pid = (try { open --raw $lock_file | str trim } catch { "" })'
+    '  if $cur_pid == ($nu.pid | into string) { rm --force $lock_file }'
+    '}'
+  ] | str join (char nl)
+}
+
+# Dispatch a folder-scoped two-way bisync script to a peer host via SSH (or YDX_TEST_SSH_RUNNER in tests).
+def _ydx-run-remote-bisync [
+  target: record           # { alias, hostname }
+  ip: string               # Resolved peer IP address
+  user: string             # SSH username
+  remote_script: string    # Self-contained Nushell bisync script
+  --stats-log: string = "" # Optional path capturing live stderr JSON stats over SSH
+]: nothing -> record {
+  let start_ts = date now
+  let test_runner = $env.YDX_TEST_SSH_RUNNER? | default "" | str trim
+  let res = if ($test_runner | is-not-empty) {
+    $remote_script | ^$test_runner $user $ip $target.alias $target.hostname | complete
+  } else {
+    if ($user | str trim | is-empty) {
+      return-error $"SSH username is empty for peer '($target.alias)' \(($ip)\); pass --user or set USER."
+    }
+    let remote_cmd = 'let s = (open --raw /dev/stdin); let f = (mktemp --suffix .nu); $s | save -f $f; try { ^$nu.current-exe --no-config-file --no-std-lib $f } finally { rm -f $f }'
+    if ($stats_log | is-not-empty) {
+      let r = do { $remote_script | ^ssh -o BatchMode=yes -o ConnectTimeout=10 -- $"($user)@($ip)" $remote_cmd e> $stats_log } | complete
+      let err_body = try { open --raw $stats_log } catch { "" }
+      { exit_code: $r.exit_code, stdout: $r.stdout, stderr: $err_body }
+    } else {
+      $remote_script | ^ssh -o BatchMode=yes -o ConnectTimeout=10 -- $"($user)@($ip)" $remote_cmd | complete
+    }
+  }
+  let dur = ((date now) - $start_ts) / 1sec | math round --precision 2
+  let err_msg = if $res.exit_code == 0 {
+    ""
+  } else {
+    let detail = if ($res.stderr | str trim | is-not-empty) {
+      $res.stderr | str trim
+    } else {
+      $res.stdout | str trim
+    }
+    $detail
+  }
+  {
+    alias: $target.alias
+    hostname: $target.hostname
+    ip: $ip
+    ok: ($res.exit_code == 0)
+    exit_code: $res.exit_code
+    duration_sec: $dur
+    error: $err_msg
+  }
+}
+
+# Escape markup brackets so dynamic paths/errors do not break nu-rich inline markup.
+def _ydx-rich-escape [text: string]: nothing -> string {
+  $text | str replace --all "[" '\['
+}
+
+# Print a styled nu-rich section rule with plain-text fallback.
+def _ydx-ui-rule [
+  title: string
+  --style: string = "bold cyan"
+  --quiet
+]: nothing -> nothing {
+  if $quiet { return }
+  try {
+    print (rich rule $title --style $style)
+  } catch {
+    print $"=== ($title) ==="
+  }
+}
+
+# Print an inline nu-rich markup line with plain-text fallback.
+def _ydx-ui-print [
+  markup: string
+  plain: string
+  --quiet
+]: nothing -> nothing {
+  if $quiet { return }
+  try {
+    rich print $markup
+  } catch {
+    print $plain
+  }
+}
+
+# Print a rounded nu-rich summary panel with plain-text fallback.
+def _ydx-ui-panel [
+  body: string
+  title: string
+  --border-style: string = "green"
+  --quiet
+]: nothing -> nothing {
+  if $quiet { return }
+  try {
+    print ($body | rich panel --title $title --box rounded --border-style $border_style)
+  } catch {
+    print $"[($title)](char nl)($body)"
+  }
+}
+
+# Format a transferred/total byte ratio with magnitude-appropriate binary units.
+export def _ydx-format-transfer-ratio [
+  done_b: int  # Transferred byte count
+  total_b: int # Total byte count
+]: nothing -> string {
+  if $total_b <= 0 {
+    return ""
+  }
+  if $total_b >= 1073741824 {
+    let d = (($done_b | into float) / 1073741824.0) | math round --precision 2
+    let t = (($total_b | into float) / 1073741824.0) | math round --precision 2
+    $"($d)/($t) GiB"
+  } else if $total_b >= 1048576 {
+    let d = (($done_b | into float) / 1048576.0) | math round --precision 1
+    let t = (($total_b | into float) / 1048576.0) | math round --precision 1
+    $"($d)/($t) MiB"
+  } else {
+    let d = (($done_b | into float) / 1024.0) | math round --precision 0 | into int
+    let t = (($total_b | into float) / 1024.0) | math round --precision 0 | into int
+    $"($d)/($t) KiB"
+  }
+}
+
+# Format a bytes-per-second transfer rate using binary units.
+export def _ydx-format-speed [
+  bps: float # Transfer rate in bytes per second
+]: nothing -> string {
+  if $bps <= 0.0 {
+    return ""
+  }
+  if $bps >= 1073741824.0 {
+    let v = ($bps / 1073741824.0) | math round --precision 2
+    $"($v) GiB/s"
+  } else if $bps >= 1048576.0 {
+    let v = ($bps / 1048576.0) | math round --precision 1
+    $"($v) MiB/s"
+  } else if $bps >= 1024.0 {
+    let v = ($bps / 1024.0) | math round --precision 0 | into int
+    $"($v) KiB/s"
+  } else {
+    let v = $bps | math round --precision 0 | into int
+    $"($v) B/s"
+  }
+}
+
+# Build the trailing ratio and speed suffix for a finished or failed progress bar from parsed rclone stats.
+export def _ydx-format-progress-suffix [
+  prog: record               # Parsed record from _ydx-parse-rclone-progress
+  --succeeded                # Clamp displayed completed count to total when the step exited 0
+  --duration-sec: float = 0.0 # Optional elapsed step seconds fallback when transferTime is absent
+  --speed-icon: string = ""  # Optional direction glyph (e.g. "↑" or "↓")
+]: nothing -> string {
+  let total_b = $prog.total_bytes? | default 0 | into int
+  if $total_b > 0 {
+    let done_b = if $succeeded { $total_b } else { $prog.bytes? | default 0 | into int }
+    let ratio = (_ydx-format-transfer-ratio $done_b $total_b)
+    let t_time = $prog.transfer_time? | default 0.0 | into float
+    let raw_sp = $prog.speed_bps? | default 0.0 | into float
+    let avg_bps = if ($done_b > 0) and ($t_time > 0.0) {
+      ($done_b | into float) / $t_time
+    } else if ($done_b > 0) and ($duration_sec > 0.0) {
+      ($done_b | into float) / $duration_sec
+    } else {
+      $raw_sp
+    }
+    let sp_str = (_ydx-format-speed $avg_bps)
+    if ($sp_str | is-not-empty) {
+      let icon_pfx = if ($speed_icon | is-not-empty) { $"($speed_icon) " } else { "" }
+      return $"($ratio) · ($icon_pfx)($sp_str)"
+    }
+    return $ratio
+  }
+  let total_c = $prog.total_checks? | default 0 | into int
+  if $total_c > 0 {
+    let done_c = if $succeeded { $total_c } else { $prog.checks? | default 0 | into int }
+    return $"($done_c)/($total_c) checked"
+  }
+  ""
+}
+
+# Print a completed/failed nu-rich progress bar line with plain-text fallback.
+def _ydx-ui-progress [
+  description: string
+  --completed: int = 100
+  --total: int = 100
+  --style: string = "green"
+  --suffix: string = ""
+  --quiet
+]: nothing -> nothing {
+  if $quiet { return }
+  let cols = try { (term size).columns - 1 } catch { 76 }
+  let base_cap = ([$cols 96] | math min)
+  let done_clamped = ([$completed 0] | math max)
+  let tot_eff = if $total <= 0 { 1 } else { $total }
+  let raw_ratio_len = ($"($done_clamped)/($tot_eff)" | str length)
+  let diff_w = if ($suffix | is-not-empty) { ($suffix | str length) - $raw_ratio_len } else { 0 }
+  let extra_w = ([$diff_w 0] | math max)
+  let adj = $base_cap - $extra_w
+  let w = ([$adj 40] | math max)
+  let pct_raw = ((($done_clamped | into float) / ($tot_eff | into float)) * 100.0 | math round | into int)
+  let pct_p0 = ([$pct_raw 0] | math max)
+  let pct_s = ([$pct_p0 100] | math min)
+  try {
+    let line = (rich progress --completed $completed --total $total --description $description --style $style --width $w)
+    let repl = if ($suffix | is-not-empty) { $" ($suffix)" } else { "" }
+    print ($line | str replace --regex '\s+\d+/\d+$' $repl)
+  } catch {
+    let tail = if ($suffix | is-not-empty) { $" ($suffix)" } else { "" }
+    if $completed >= $total {
+      print $"($description) [██████████] 100%($tail)"
+    } else {
+      print $"($description) [░░░░░░░░░░] ($pct_s)%($tail)"
+    }
+  }
+}
+
+# Parse the latest rclone --use-json-log stats line for progress percentage, counts, speed, and transfer direction.
+export def _ydx-parse-rclone-progress [
+  log_text: string          # Raw stderr/log text from rclone --use-json-log
+  --local-path: string = "" # Optional local folder path for accurate upload/download detection
+]: nothing -> record<pct: any, bytes: int, total_bytes: int, checks: int, total_checks: int, speed_bps: float, transfer_time: float, dir_icon: string> {
+  let lp = $local_path | str trim --right --char "/"
+  mut saw_up = false
+  mut saw_down = false
+  mut latest_bytes_st: any = null
+  mut latest_checks_st: any = null
+  for line in ($log_text | lines) {
+    let trimmed = $line | str trim
+    if not ($trimmed | str starts-with "{") { continue }
+    let parsed = try { $trimmed | from json } catch { null }
+    if $parsed == null { continue }
+    let st = $parsed.stats? | default null
+    if $st == null { continue }
+    for x in ($st.transferring? | default []) {
+      let sf = ($x.srcFs? | default "" | into string | str trim --right --char "/")
+      let df = ($x.dstFs? | default "" | into string | str trim --right --char "/")
+      if ($lp | is-not-empty) {
+        if ($sf | str ends-with $lp) { $saw_up = true }
+        if ($df | str ends-with $lp) { $saw_down = true }
+      } else {
+        let s_loc = $sf | str starts-with "local"
+        let d_loc = $df | str starts-with "local"
+        if $s_loc and (not $d_loc) { $saw_up = true }
+        if $d_loc and (not $s_loc) { $saw_down = true }
+      }
+    }
+    if ($st.totalBytes? | default 0 | into int) > 0 {
+      $latest_bytes_st = $st
+    } else if ($st.totalChecks? | default 0 | into int) > 0 {
+      $latest_checks_st = $st
+    }
+  }
+  let dir_icon = if $saw_up and $saw_down { "⇅" } else if $saw_up { "↑" } else if $saw_down { "↓" } else { "⇅" }
+  let st = if $latest_bytes_st != null { $latest_bytes_st } else { $latest_checks_st }
+  if $st == null {
+    return { pct: null, bytes: 0, total_bytes: 0, checks: 0, total_checks: 0, speed_bps: 0.0, transfer_time: 0.0, dir_icon: "" }
+  }
+  let total_b = $st.totalBytes? | default 0 | into int
+  let done_b = $st.bytes? | default 0 | into int
+  let total_c = $st.totalChecks? | default 0 | into int
+  let done_c = $st.checks? | default 0 | into int
+  if $total_b > 0 {
+    let raw_pct = ((($done_b | into float) / ($total_b | into float)) * 100.0 | math floor | into int)
+    let p0 = ([$raw_pct 0] | math max)
+    let clamped = ([$p0 100] | math min)
+    let top_sp = $st.speed? | default 0.0 | into float
+    let t_time = $st.transferTime? | default 0.0 | into float
+    let xfer_sp = try {
+      $st.transferring? | default [] | each { |x| $x.speed? | default 0.0 | into float } | math sum
+    } catch {
+      0.0
+    }
+    let sp_bps = if $top_sp > 0.0 {
+      $top_sp
+    } else if $xfer_sp > 0.0 {
+      $xfer_sp
+    } else if ($done_b > 0) and ($t_time > 0.0) {
+      ($done_b | into float) / $t_time
+    } else {
+      0.0
+    }
+    return {
+      pct: $clamped
+      bytes: $done_b
+      total_bytes: $total_b
+      checks: $done_c
+      total_checks: $total_c
+      speed_bps: $sp_bps
+      transfer_time: $t_time
+      dir_icon: $dir_icon
+    }
+  }
+  if $total_c > 0 {
+    let raw_pct = ((($done_c | into float) / ($total_c | into float)) * 100.0 | math floor | into int)
+    let p0 = ([$raw_pct 0] | math max)
+    let clamped = ([$p0 100] | math min)
+    return {
+      pct: $clamped
+      bytes: 0
+      total_bytes: 0
+      checks: $done_c
+      total_checks: $total_c
+      speed_bps: 0.0
+      transfer_time: 0.0
+      dir_icon: ""
+    }
+  }
+  { pct: null, bytes: 0, total_bytes: 0, checks: 0, total_checks: 0, speed_bps: 0.0, transfer_time: 0.0, dir_icon: "" }
+}
+
+# Run work while animating a 0%->99% progress bar on a TTY using live rclone JSON stats (0% scanning until stats arrive; builtin-only inside job spawn).
+def _ydx-ui-run-with-bar [
+  label: string
+  work: closure
+  --stats-log: string = ""
+  --style: string = "cyan"
+  --speed-icon: string = "⇅"
+  --local-path: string = ""
+  --quiet
+]: nothing -> any {
+  if $quiet or (not (is-terminal --stdout)) {
+    return (do $work)
+  }
+  let lbl = $label
+  let stats_file = $stats_log
+  let sp_icon = $speed_icon
+  let lp = $local_path | str trim --right --char "/"
+  let bar_ansi = if $style == "yellow" { ansi yellow } else if $style == "red" { ansi red } else { ansi cyan }
+  let dim_ansi = ansi dark_gray
+  let rst = ansi reset
+  let t0 = date now
+  let esc = "\u{1b}"
+  print --raw -n $"(ansi cursor_off)($esc)[?7l"
+  let job_id = job spawn {
+    let bar_w = 28
+    let spin_frames = ["⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"]
+    let spin_len = ($spin_frames | length)
+    mut frame_i: int = 0
+    mut phase: string = "scan"
+    mut pct: int = 0
+    mut done_b: int = 0
+    mut total_b: int = 0
+    mut done_c: int = 0
+    mut total_c: int = 0
+    mut speed_bps: float = 0.0
+    mut saw_up: bool = false
+    mut saw_down: bool = false
+    mut live_icon: string = $sp_icon
+    loop {
+      let elapsed = ((date now) - $t0) / 1sec
+      let elapsed_str = $elapsed | math round --precision 1
+      if ($stats_file | is-not-empty) and ($stats_file | path exists) {
+        let tail = try { open --raw $stats_file | lines | last 16 | reverse } catch { [] }
+        for ln in $tail {
+          let tr = $ln | str trim
+          if not ($tr | str starts-with "{") { continue }
+          let obj = try { $tr | from json } catch { null }
+          if $obj == null { continue }
+          let st = $obj.stats? | default null
+          if $st == null { continue }
+          let tb = $st.totalBytes? | default 0 | into int
+          let db = $st.bytes? | default 0 | into int
+          if $tb > 0 {
+            let rp = ((($db | into float) / ($tb | into float)) * 100.0 | math floor | into int)
+            let p0 = ([$rp 0] | math max)
+            let top_sp = $st.speed? | default 0.0 | into float
+            let t_time = $st.transferTime? | default 0.0 | into float
+            let xfers = $st.transferring? | default []
+            for x in $xfers {
+              let sf = ($x.srcFs? | default "" | into string | str trim --right --char "/")
+              let df = ($x.dstFs? | default "" | into string | str trim --right --char "/")
+              if ($lp | is-not-empty) {
+                if ($sf | str ends-with $lp) { $saw_up = true }
+                if ($df | str ends-with $lp) { $saw_down = true }
+              } else {
+                let s_loc = $sf | str starts-with "local"
+                let d_loc = $df | str starts-with "local"
+                if $s_loc and (not $d_loc) { $saw_up = true }
+                if $d_loc and (not $s_loc) { $saw_down = true }
+              }
+            }
+            $live_icon = if $saw_up and $saw_down { "⇅" } else if $saw_up { "↑" } else if $saw_down { "↓" } else { $sp_icon }
+            let xfer_sp = try {
+              $xfers | each { |x| $x.speed? | default 0.0 | into float } | math sum
+            } catch {
+              0.0
+            }
+            $speed_bps = if $top_sp > 0.0 {
+              $top_sp
+            } else if $xfer_sp > 0.0 {
+              $xfer_sp
+            } else if ($db > 0) and ($t_time > 0.0) {
+              ($db | into float) / $t_time
+            } else {
+              0.0
+            }
+            $phase = "bytes"
+            $pct = ([$p0 99] | math min)
+            $done_b = $db
+            $total_b = $tb
+            break
+          }
+          let tc = $st.totalChecks? | default 0 | into int
+          let dc = $st.checks? | default 0 | into int
+          if $tc > 0 {
+            let rp = ((($dc | into float) / ($tc | into float)) * 100.0 | math floor | into int)
+            let p0 = ([$rp 0] | math max)
+            $phase = "checks"
+            $pct = ([$p0 99] | math min)
+            $done_c = $dc
+            $total_c = $tc
+            $speed_bps = 0.0
+            break
+          }
+          $phase = "scan"
+          $pct = 0
+          $done_b = 0
+          $total_b = 0
+          $done_c = 0
+          $total_c = 0
+          $speed_bps = 0.0
+          break
+        }
+      }
+      let line = if $phase == "scan" {
+        let spin = ($spin_frames | get ($frame_i mod $spin_len))
+        let empty_all = 0..<$bar_w | each { "━" } | str join
+        $"($bar_ansi)($spin)($rst) ($lbl) ($dim_ansi)($empty_all)($rst)  0% scanning... \(($elapsed_str)s\)"
+      } else {
+        let filled = ((($pct | into float) / 100.0 * ($bar_w | into float)) | math floor | into int)
+        let empty = $bar_w - $filled
+        let head = if ($filled > 0) and ($filled < $bar_w) { "╸" } else { "" }
+        let body_n = if $head == "" { $filled } else { $filled - 1 }
+        let filled_str = if $body_n > 0 { 0..<$body_n | each { "━" } | str join } else { "" }
+        let empty_str = if $empty > 0 { 0..<$empty | each { "━" } | str join } else { "" }
+        if $phase == "checks" {
+          $"($lbl) ($bar_ansi)($filled_str)($head)($dim_ansi)($empty_str)($rst)  ($pct)% \(($elapsed_str)s\) ($done_c)/($total_c) checked"
+        } else {
+          let size_str = if $total_b >= 1073741824 {
+            let d = (($done_b | into float) / 1073741824.0) | math round --precision 2
+            let t = (($total_b | into float) / 1073741824.0) | math round --precision 2
+            $"($d)/($t) GiB"
+          } else if $total_b >= 1048576 {
+            let d = (($done_b | into float) / 1048576.0) | math round --precision 1
+            let t = (($total_b | into float) / 1048576.0) | math round --precision 1
+            $"($d)/($t) MiB"
+          } else {
+            let d = (($done_b | into float) / 1024.0) | math round --precision 0 | into int
+            let t = (($total_b | into float) / 1024.0) | math round --precision 0 | into int
+            $"($d)/($t) KiB"
+          }
+          let sp_str = if $speed_bps >= 1073741824.0 {
+            let v = ($speed_bps / 1073741824.0) | math round --precision 2
+            $"($v) GiB/s"
+          } else if $speed_bps >= 1048576.0 {
+            let v = ($speed_bps / 1048576.0) | math round --precision 1
+            $"($v) MiB/s"
+          } else if $speed_bps >= 1024.0 {
+            let v = ($speed_bps / 1024.0) | math round --precision 0 | into int
+            $"($v) KiB/s"
+          } else if $speed_bps > 0.0 {
+            let v = $speed_bps | math round --precision 0 | into int
+            $"($v) B/s"
+          } else {
+            ""
+          }
+          let icon_pfx = if ($live_icon | is-not-empty) { $"($live_icon) " } else { "" }
+          let sp_tail = if ($sp_str | is-not-empty) { $" · ($icon_pfx)($sp_str)" } else { "" }
+          $"($lbl) ($bar_ansi)($filled_str)($head)($dim_ansi)($empty_str)($rst)  ($pct)% \(($elapsed_str)s\) ($size_str)($sp_tail)"
+        }
+      }
+      $frame_i = $frame_i + 1
+      print --raw -n $"(char cr)(ansi erase_entire_line)($line)"
+      sleep 80ms
+    }
+  }
+  try {
+    do $work
+  } finally {
+    try { job kill $job_id } catch { }
+    print --raw -n $"($esc)[?7h(ansi cursor_on)(char cr)(ansi erase_entire_line)"
+  }
+}
+
+# Run folder-scoped two-way rclone bisync on the current subfolder, then on target peer workstation(s).
+export def "ydx sync here" [
+  host?: string@_ydx-complete-peer-hosts # Peer alias from yandex_sync_hosts (defaults to yandex_sync_default_host or first peer)
+  --all (-a)                             # Run two-way bisync on all other peer machines
+  --local-only (-l)                      # Two-way bisync current folder with Yandex only (skip remote SSH)
+  --resync                               # Force --resync --resync-mode newer on local (and remote) folder
+  --dry-run (-n)                         # Preview local and remote bisync without modifying files or listings
+  --force (-f)                           # Bypass native yandex-disk daemon guard and lock/safety checks
+  --quiet (-q)                           # Suppress live progress output
+  --user (-u): string = ""               # SSH username for peer hosts (defaults to $env.USER)
+  --dir: string = ""                     # Override folder to sync (defaults to $env.PWD)
+  --local-dir: string = ""               # Override local Yandex.Disk root directory
+  --remote: string = "yandex:"           # Override rclone remote
+  --config-path: string = ""             # Override yandex-disk config.cfg path
+  --state-dir: string = ""               # Override machine-local state directory
+  --ips-path: string = ""                # Override ips.json path
+  --hostname: string = ""                # Override current hostname (for testing)
+]: nothing -> record {
+  let eff_local = if ($local_dir | is-empty) { _ydx-default-local-dir } else { $local_dir | path expand }
+  let eff_config = if ($config_path | is-empty) { _ydx-default-config-path } else { $config_path | path expand }
+  let eff_state = if ($state_dir | is-empty) { _ydx-default-state-dir } else { $state_dir | path expand }
+  let eff_ips = if ($ips_path | is-not-empty) { $ips_path } else { $env.MY_ENV_VARS?.ips? | default "" }
+  let eff_user = if ($user | str trim | is-not-empty) { $user | str trim } else { $env.USER? | default "" }
+  let eff_host = if ($hostname | str trim | is-not-empty) {
+    $hostname | str trim
+  } else {
+    try { sys host | get hostname } catch { "unknown" }
+  }
+  let log_file = $eff_state | path join "rclone-bisync.log"
+  let main_workdir = $eff_state | path join "bisync-workdir"
+  let here_workdir = $eff_state | path join "here-bisync-workdir"
+  let mode = "bisync"
+
+  if (not $force) and (_ydx-daemon-running) {
+    return-error "Native yandex-disk daemon is active. Run 'ydx sync disable-daemon' or pass --force."
+  }
+
+  let dir_info = _ydx-resolve-here-dir $dir $eff_local
+  let exclude_dirs = _ydx-parse-exclude-dirs $eff_config
+  let full_filters = _ydx-build-filters-content $exclude_dirs
+  if (_ydx-is-path-excluded $dir_info.rel_dir $full_filters) {
+    return-error $"Directory '($dir_info.rel_dir)' is excluded by filters.txt."
+  }
+
+  let targets = _ydx-resolve-here-targets ($host | default "") $eff_host --all=$all --local-only=$local_only
+  let resolved_targets = $targets | each { |t|
+    let ip = _ydx-resolve-host-ip $t.hostname $eff_ips
+    { alias: $t.alias, hostname: $t.hostname, ip: $ip }
+  }
+
+  let scoped_filters = _ydx-build-folder-filters $dir_info.rel_dir $exclude_dirs
+  let remote_dst = _ydx-remote-join $remote $dir_info.rel_dir
+  let total_steps = 1 + ($resolved_targets | length)
+  let dry_badge = if $dry_run { " · DRY-RUN" } else { "" }
+  let active_style = if $dry_run { "yellow" } else { "cyan" }
+  let done_style = if $dry_run { "yellow" } else { "green" }
+  let peers_desc = if ($resolved_targets | is-empty) {
+    "local-only"
+  } else {
+    $resolved_targets | each { |t| $"($t.alias) \(($t.ip)\)" } | str join ", "
+  }
+  let safe_rel = _ydx-rich-escape $dir_info.rel_dir
+  let safe_remote = _ydx-rich-escape $remote_dst
+  let safe_peers = _ydx-rich-escape $peers_desc
+
+  _ydx-ensure-state-dir $eff_state | ignore
+  let lock = _ydx-acquire-lock $eff_state
+  if not $lock.acquired {
+    return-error $"ydx sync is already running with active PID ($lock.pid); retry after it finishes."
+  }
+
+  try {
+    let prep = _ydx-prepare-here-bisync $dir_info.abs_dir $remote_dst $dir_info.rel_dir $scoped_filters $main_workdir $here_workdir --resync=$resync --dry-run=$dry_run
+    try {
+      let resync_tag = if $prep.needs_resync { " (resync)" } else { "" }
+
+      _ydx-ui-rule $"ydx sync here · ($mode)($resync_tag)($dry_badge)" --style (if $dry_run { "bold yellow" } else { "bold cyan" }) --quiet=$quiet
+      _ydx-ui-print $"[dim]Folder:[/] [bold]($safe_rel)[/]  [dim]Remote:[/] ($safe_remote)  [dim]Baseline:[/] ($prep.source)  [dim]Peers:[/] ($safe_peers)" $"Folder: ($dir_info.rel_dir)  Remote: ($remote_dst)  Baseline: ($prep.source)  Peers: ($peers_desc)" --quiet=$quiet
+
+      if not $dry_run {
+        ^rclone mkdir $remote_dst | complete | ignore
+      }
+
+      let start_ts = date now
+      let args = _ydx-build-folder-rclone-args $dir_info.abs_dir $remote_dst $prep.filters_file $prep.workdir --resync=$prep.needs_resync --dry-run=$dry_run --force=$force
+      let run_args = $args | append ["--stats" "200ms" "--stats-log-level" "NOTICE" "--use-json-log"]
+      let step1_label = $"Step 1/($total_steps) Local bisync($resync_tag)"
+      let step1_log = mktemp --suffix .ydx-stats
+      let rc = try {
+        _ydx-ui-run-with-bar $step1_label {
+          let r = do { ^rclone ...$run_args e> $step1_log } | complete
+          let err_body = try { open --raw $step1_log } catch { "" }
+          { exit_code: $r.exit_code, stdout: $r.stdout, stderr: $err_body }
+        } --stats-log $step1_log --style $active_style --speed-icon "⇅" --local-path $dir_info.abs_dir --quiet=$quiet
+      } finally {
+        rm --force $step1_log
+      }
+      let local_dur = ((date now) - $start_ts) / 1sec | math round --precision 2
+      let step1_prog = _ydx-parse-rclone-progress $rc.stderr --local-path $dir_info.abs_dir
+
+      if $rc.exit_code != 0 {
+        let err_text = $rc.stderr | str trim
+        _ydx-append-log $log_file $"ydx sync here FAILED local ($mode) '($dir_info.rel_dir)' exit=($rc.exit_code): ($err_text)"
+        let fail_pct = $step1_prog.pct | default 0
+        let fail_sfx = _ydx-format-progress-suffix $step1_prog --duration-sec $local_dur --speed-icon $step1_prog.dir_icon
+        _ydx-ui-progress $"✗ ($step1_label) \(exit=($rc.exit_code), ($local_dur)s\)" --completed $fail_pct --total 100 --style "red" --suffix $fail_sfx --quiet=$quiet
+        return-error $"Local rclone ($mode) failed for '($dir_info.rel_dir)' \(exit=($rc.exit_code)\): ($err_text)"
+      }
+      let ok_sfx = _ydx-format-progress-suffix $step1_prog --succeeded --duration-sec $local_dur --speed-icon $step1_prog.dir_icon
+      _ydx-ui-progress $"✓ ($step1_label) \(($local_dur)s\)" --completed 100 --total 100 --style $done_style --suffix $ok_sfx --quiet=$quiet
+
+      mut target_results = []
+      if ($resolved_targets | is-not-empty) {
+        let remote_script = _ydx-build-remote-bisync-script $dir_info.rel_dir $remote $scoped_filters --resync=$resync --dry-run=$dry_run --force=$force
+        mut step_idx = 1
+        for t in $resolved_targets {
+          $step_idx = $step_idx + 1
+          let peer_label = $"Step ($step_idx)/($total_steps) Remote bisync (_ydx-rich-escape $t.alias)"
+          let peer_log = mktemp --suffix .ydx-stats
+          let pull_out = try {
+            let res = _ydx-ui-run-with-bar $peer_label { _ydx-run-remote-bisync $t $t.ip $eff_user $remote_script --stats-log $peer_log } --stats-log $peer_log --style $active_style --speed-icon "⇅" --quiet=$quiet
+            let p_txt = try { open --raw $peer_log } catch { "" }
+            { tr: $res, prog: (_ydx-parse-rclone-progress $p_txt) }
+          } finally {
+            rm --force $peer_log
+          }
+          let tr = $pull_out.tr
+          if $tr.ok {
+            let p_sfx = _ydx-format-progress-suffix $pull_out.prog --succeeded --duration-sec $tr.duration_sec --speed-icon $pull_out.prog.dir_icon
+            _ydx-ui-progress $"✓ ($peer_label) \(($tr.duration_sec)s\)" --completed 100 --total 100 --style $done_style --suffix $p_sfx --quiet=$quiet
+          } else {
+            let p_pct = $pull_out.prog.pct | default 0
+            let p_sfx = _ydx-format-progress-suffix $pull_out.prog --duration-sec $tr.duration_sec --speed-icon $pull_out.prog.dir_icon
+            _ydx-ui-progress $"✗ ($peer_label) \(exit=($tr.exit_code), ($tr.duration_sec)s\)" --completed $p_pct --total 100 --style "red" --suffix $p_sfx --quiet=$quiet
+          }
+          $target_results = $target_results | append $tr
+        }
+      }
+
+      let ok_count = $target_results | where ok | length
+      let total_targets = $target_results | length
+      let peer_summary = if $total_targets == 0 { "local-only" } else { $"($ok_count)/($total_targets) ok" }
+      _ydx-append-log $log_file $"ydx sync here ($mode) resync=($prep.needs_resync) source=($prep.source) dry_run=($dry_run) '($dir_info.rel_dir)' local_dur=($local_dur)s peers=($ok_count)/($total_targets)"
+
+      let failed = $target_results | where { |tr| not $tr.ok }
+      if ($failed | is-not-empty) {
+        let summary = $failed | each { |f| $"($f.alias) \(($f.ip)\): ($f.error)" } | str join "; "
+        let fail_body = $"Folder: ($dir_info.rel_dir)\nMode: ($mode)($resync_tag)($dry_badge)\nBaseline: ($prep.source)\nLocal: ($local_dur)s\nPeers: ($peer_summary)\nError: ($summary)"
+        _ydx-ui-panel $fail_body "ydx sync here Failed" --border-style red --quiet=$quiet
+        return-error $"Local bisync succeeded for '($dir_info.rel_dir)', but remote bisync failed on: ($summary)"
+      }
+
+      let panel_title = if $dry_run { "ydx sync here Dry-Run Complete" } else { "ydx sync here Complete" }
+      let panel_style = if $dry_run { "yellow" } else { "green" }
+      let ok_body = $"Folder: ($dir_info.rel_dir)\nMode: ($mode)($resync_tag)($dry_badge)\nBaseline: ($prep.source)\nLocal: ($local_dur)s\nPeers: ($peer_summary)"
+      _ydx-ui-panel $ok_body $panel_title --border-style $panel_style --quiet=$quiet
+
+      {
+        rel_dir: $dir_info.rel_dir
+        mode: $mode
+        resync: $prep.needs_resync
+        baseline_source: $prep.source
+        dry_run: $dry_run
+        local_ok: true
+        local_duration_sec: $local_dur
+        targets: $target_results
+      }
+    } finally {
+      if ($prep.temp_dir | is-not-empty) and ($prep.temp_dir | path exists) { rm -rf $prep.temp_dir }
+    }
+  } finally {
+    _ydx-release-lock $lock.lock_file $lock.pid
+  }
+}
+
+# Format a byte count using base-2 units matching native `yandex-disk status` output.
+export def _ydx-format-bytes [
+  bytes: int # Byte count to format
+]: nothing -> string {
+  if $bytes <= 0 {
+    return "0 B"
+  }
+  let kb = 1024.0
+  let mb = $kb * 1024.0
+  let gb = $mb * 1024.0
+  let tb = $gb * 1024.0
+  let b = $bytes | into float
+  let pair = if $b >= $tb {
+    { val: ($b / $tb), unit: "TB" }
+  } else if $b >= $gb {
+    { val: ($b / $gb), unit: "GB" }
+  } else if $b >= $mb {
+    { val: ($b / $mb), unit: "MB" }
+  } else if $b >= $kb {
+    { val: ($b / $kb), unit: "KB" }
+  } else {
+    return $"($bytes) B"
+  }
+  let rounded = $pair.val | math round --precision 2
+  let whole = $rounded | math floor | into int
+  let frac = (($rounded - $whole) * 100.0 | math round | into int)
+  $"($whole).($frac | fill --alignment right --character '0' --width 2) ($pair.unit)"
+}
+
+# Convert a byte count to base-2 GiB rounded to 2 decimal places.
+export def _ydx-bytes-to-gb [
+  bytes: int # Byte count to convert
+]: nothing -> float {
+  if $bytes <= 0 {
+    return 0.0
+  }
+  (($bytes | into float) / 1073741824.0) | math round --precision 2
+}
+
+# Map persisted bisync state.json and active lock status to a widget core status string.
+export def _ydx-map-core-status [
+  state: record     # Parsed state.json record
+  lock_active: bool # True when sync.lock holds a live PID
+]: nothing -> string {
+  if $lock_active {
+    return "syncing"
+  }
+  let raw_st = $state.status? | default "never_run" | into string
+  match $raw_st {
+    "ok" => "idle"
+    "warning_conflicts" => "conflicts"
+    "never_run" => "never_run"
+    "" => "never_run"
+    _ => "error"
+  }
+}
+
+# Return true when quota_cache.json has positive total_bytes and age strictly below ttl_sec.
+export def _ydx-quota-cache-fresh [
+  cache: record  # Parsed quota_cache.json record
+  ttl_sec: int   # Maximum allowed age in seconds
+  now_epoch: int # Current UNIX epoch seconds
+]: nothing -> bool {
+  let total = $cache.total_bytes? | default 0 | into int
+  let fetched = $cache.fetched_epoch? | default null
+  if ($total <= 0) or ($fetched == null) {
+    return false
+  }
+  let age = $now_epoch - ($fetched | into int)
+  ($age >= 0) and ($age < $ttl_sec)
+}
+
+# Read persisted quota_cache.json or return empty record when missing/unreadable.
+def _ydx-read-quota-cache [state_dir: string]: nothing -> record {
+  let cache_file = $state_dir | path join "quota_cache.json"
+  if not ($cache_file | path exists) {
+    return {}
+  }
+  try {
+    open $cache_file
+  } catch {
+    {}
+  }
+}
+
+# Atomically persist quota_cache.json with mode 0600 inside state_dir.
+def _ydx-write-quota-cache [state_dir: string, cache: record]: nothing -> nothing {
+  _ydx-ensure-state-dir $state_dir | ignore
+  let cache_file = $state_dir | path join "quota_cache.json"
+  let tmp_file = $state_dir | path join $"quota_cache.json.tmp.($nu.pid)"
+  $cache | to json | save --force $tmp_file
+  ^chmod 600 $tmp_file | complete | ignore
+  mv --force $tmp_file $cache_file
+}
+
+# Fetch Yandex.Disk storage quota without ever triggering GPG decryption.
+# Prefers Yandex REST /v1/disk when an OAuth token is already in memory; falls back to `rclone about --json`.
+def _ydx-fetch-quota [remote: string]: nothing -> record {
+  let now_epoch = ((date now | into int) / 1_000_000_000 | math floor)
+  let now_iso = date now | format date "%Y-%m-%dT%H:%M:%S%:z"
+  let tok = $env.MY_ENV_VARS?.api_keys?.yandex_disk? | default "" | into string | str trim
+
+  if ($tok | is-not-empty) {
+    let api_res = try {
+      http get --max-time 5sec "https://cloud-api.yandex.net/v1/disk" -H {
+        Authorization: $"OAuth ($tok)"
+        Accept: "application/json"
+      }
+    } catch {
+      {}
+    }
+    let total = $api_res.total_space? | default 0 | into int
+    if $total > 0 {
+      let used = $api_res.used_space? | default 0 | into int
+      let trash = $api_res.trash_size? | default 0 | into int
+      let free = if ($total > $used) { $total - $used } else { 0 }
+      return {
+        total_bytes: $total
+        used_bytes: $used
+        free_bytes: $free
+        trash_bytes: $trash
+        source: "yandex_api"
+        fetched_epoch: $now_epoch
+        fetched_at: $now_iso
+      }
+    }
+  }
+
+  let rc = ^rclone about $remote --json | complete
+  if $rc.exit_code != 0 {
+    return-error $"rclone about ($remote) failed: ($rc.stderr | str trim)"
+  }
+  let parsed = try { $rc.stdout | from json } catch { |e|
+    return-error $"Failed to parse rclone about output: ($e.msg)"
+  }
+  let total = $parsed.total? | default 0 | into int
+  if $total <= 0 {
+    return-error "rclone about returned invalid total quota."
+  }
+  let used = $parsed.used? | default 0 | into int
+  let free = $parsed.free? | default (if ($total > $used) { $total - $used } else { 0 }) | into int
+  {
+    total_bytes: $total
+    used_bytes: $used
+    free_bytes: $free
+    trash_bytes: null
+    source: "rclone_about"
+    fetched_epoch: $now_epoch
+    fetched_at: $now_iso
+  }
+}
+
+# Widget-ready status matching native `ydx status` (core status + cached Total/Used/Free/Trash) without touching `ydx sync status`.
+export def "ydx sync widget-status" [
+  --state-dir: string = ""     # Override machine-local state directory
+  --remote: string = "yandex:" # Remote target for rclone about fallback
+  --ttl: int = 900             # Quota cache TTL in seconds (default 15 minutes)
+  --refresh-quota (-r)         # Force storage quota refresh
+  --no-network                 # Read local state/cache only (never hit network)
+  --raw                        # Return structured record
+  --json (-j)                  # Emit compact single-line JSON for kira.cloud / Waybar widgets
+  --kv                         # Emit 2-line 'Status: ...\nUsage: ...' format matching ydx_status.nu
+]: nothing -> any {
+  let eff_state = if ($state_dir | is-empty) { _ydx-default-state-dir } else { $state_dir | path expand }
+  let st = _ydx-read-state $eff_state
+  let lock_file = $eff_state | path join "sync.lock"
+  let lock_active = if ($lock_file | path exists) {
+    let raw_pid = try { open --raw $lock_file | str trim } catch { "" }
+    let pid = try { $raw_pid | into int } catch { -1 }
+    _ydx-pid-alive $pid
+  } else {
+    false
+  }
+
+  let core_status = _ydx-map-core-status $st $lock_active
+  let now_epoch = ((date now | into int) / 1_000_000_000 | math floor)
+  let cached = _ydx-read-quota-cache $eff_state
+  let is_fresh = _ydx-quota-cache-fresh $cached $ttl $now_epoch
+
+  mut quota = $cached
+  mut quota_cached = false
+  mut quota_stale = false
+
+  if ($is_fresh and (not $refresh_quota)) {
+    $quota_cached = true
+  } else if $no_network {
+    $quota_cached = (($cached.total_bytes? | default 0 | into int) > 0)
+    $quota_stale = (($cached.total_bytes? | default 0 | into int) > 0) and (not $is_fresh)
+  } else {
+    let fetched = try { _ydx-fetch-quota $remote } catch { {} }
+    if ($fetched.total_bytes? | default 0 | into int) > 0 {
+      _ydx-write-quota-cache $eff_state $fetched
+      $quota = $fetched
+      $quota_cached = false
+      $quota_stale = false
+    } else if (($cached.total_bytes? | default 0 | into int) > 0) {
+      $quota_cached = true
+      $quota_stale = true
+    } else {
+      $quota_cached = false
+      $quota_stale = true
+    }
+  }
+
+  let total_bytes = $quota.total_bytes? | default 0 | into int
+  let used_bytes = $quota.used_bytes? | default 0 | into int
+  let free_bytes = $quota.free_bytes? | default (if ($total_bytes > $used_bytes) { $total_bytes - $used_bytes } else { 0 }) | into int
+  let trash_bytes = $quota.trash_bytes? | default null
+  let total_gb = _ydx-bytes-to-gb $total_bytes
+  let used_gb = _ydx-bytes-to-gb $used_bytes
+  let free_gb = _ydx-bytes-to-gb $free_bytes
+  let trash_gb = if $trash_bytes != null { _ydx-bytes-to-gb ($trash_bytes | into int) } else { null }
+  let pct = if $total_bytes > 0 { ((($used_bytes | into float) / ($total_bytes | into float)) * 100.0) | math round --precision 1 } else { 0.0 }
+  let total_str = _ydx-format-bytes $total_bytes
+  let used_str = _ydx-format-bytes $used_bytes
+  let free_str = _ydx-format-bytes $free_bytes
+  let trash_str = if $trash_bytes != null { _ydx-format-bytes ($trash_bytes | into int) } else { "N/A" }
+
+  let report = {
+    status: $core_status
+    bisync_status: ($st.status? | default "never_run")
+    last_run: ($st.last_run? | default "")
+    total_bytes: $total_bytes
+    used_bytes: $used_bytes
+    free_bytes: $free_bytes
+    trash_bytes: $trash_bytes
+    total_gb: $total_gb
+    used_gb: $used_gb
+    free_gb: $free_gb
+    trash_gb: $trash_gb
+    pct: $pct
+    total: $total_str
+    used: $used_str
+    free: $free_str
+    trash: $trash_str
+    quota_cached: $quota_cached
+    quota_stale: $quota_stale
+    quota_fetched_at: ($quota.fetched_at? | default "")
+  }
+
+  if $json {
+    return ($report | to json --raw)
+  }
+  if $kv {
+    return $"Status: ($core_status)\nUsage: ($used_str) / ($total_str) / ($trash_str)"
+  }
+  if $raw {
+    return $report
+  }
+  [
+    { item: "Synchronization core status", status: $core_status }
+    { item: "Total", status: $total_str }
+    { item: "Used", status: $used_str }
+    { item: "Available", status: $free_str }
+    { item: "Trash size", status: $trash_str }
+    { item: "Last sync", status: ($st.last_run? | default "") }
+  ]
 }
