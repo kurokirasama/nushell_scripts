@@ -538,6 +538,19 @@ def _ydx-pid-alive [pid: int]: nothing -> bool {
   $res.exit_code == 0
 }
 
+# Inspect sync.lock without creating directories or mutating lock state.
+export def _ydx-check-lock [state_dir: string]: nothing -> record<active: bool, pid: int, lock_file: string> {
+  let lock_file = $state_dir | path join "sync.lock"
+  if ($lock_file | path exists) {
+    let raw_pid = try { open --raw $lock_file | str trim } catch { "" }
+    let existing_pid = try { $raw_pid | into int } catch { -1 }
+    if (_ydx-pid-alive $existing_pid) {
+      return { active: true, pid: $existing_pid, lock_file: $lock_file }
+    }
+  }
+  { active: false, pid: -1, lock_file: $lock_file }
+}
+
 # Acquire PID-checked lock file, recovering stale locks from dead PIDs.
 def _ydx-acquire-lock [state_dir: string]: nothing -> record {
   _ydx-ensure-state-dir $state_dir | ignore
@@ -2677,7 +2690,7 @@ export def _ydx-peer-host-aliases [
 }
 
 # Dynamic parameter completer for `ydx sync here <host>` (Nushell 0.116+ token record signature).
-def _ydx-complete-peer-hosts [token: record]: nothing -> list<string> {
+export def _ydx-complete-peer-hosts [token: record]: nothing -> list<string> {
   _ydx-peer-host-aliases
 }
 
@@ -2811,6 +2824,70 @@ export def _ydx-build-folder-filters [
   let lines = $unanchored | append $rebased
   let body = $lines | str join (char nl)
   $"($body)(char nl)"
+}
+
+# Return true when rclone bisync aborted solely due to the subfolder "all files were changed" safety check.
+export def _ydx-is-all-files-changed-abort [
+  exit_code: int      # Process exit code
+  stderr_text: string # Captured stderr text from rclone bisync
+]: nothing -> bool {
+  ($exit_code != 0) and ($stderr_text =~ '(?i)all files were changed')
+}
+
+# Detect rclone bisync's empty-directory critical abort and identify which side ("path1" | "path2" | "").
+export def _ydx-is-empty-listing-abort [
+  exit_code: int      # Process exit code
+  stderr_text: string # Captured stderr text from rclone bisync
+]: nothing -> string {
+  if $exit_code == 0 {
+    return ""
+  }
+  if ($stderr_text =~ '(?i)empty current path1 listing') {
+    "path1"
+  } else if ($stderr_text =~ '(?i)empty current path2 listing') {
+    "path2"
+  } else {
+    ""
+  }
+}
+
+# Extract clean human-readable error messages from rclone --use-json-log stderr output.
+export def _ydx-extract-rclone-error [stderr_text: string]: nothing -> string {
+  let errs = $stderr_text
+    | lines
+    | each { |line|
+      let trimmed = $line | str trim
+      if ($trimmed | str starts-with "{") {
+        try {
+          let obj = $trimmed | from json
+          let lvl = $obj.level? | default "" | str lowercase
+          if $lvl == "error" {
+            $obj.msg? | default "" | ansi strip | str trim
+          } else {
+            null
+          }
+        } catch { null }
+      } else {
+        null
+      }
+    }
+    | compact
+    | where { |m| $m | is-not-empty }
+  if ($errs | is-not-empty) {
+    $errs | uniq | str join "; "
+  } else {
+    $stderr_text | ansi strip | str trim
+  }
+}
+
+# Remove cached subfolder bisync listing files so the next non-empty sync starts cleanly via resync.
+def _ydx-clear-here-listings [workdir: string, sub_base: string]: nothing -> nothing {
+  for sfx in [".path1.lst" ".path2.lst" ".path1.lst-new" ".path2.lst-new"] {
+    let p = $workdir | path join ($sub_base + $sfx)
+    if ($p | path exists) {
+      rm --force $p
+    }
+  }
 }
 
 # Build argument vector for folder-scoped two-way rclone bisync (harmonious with hourly bisync).
@@ -3037,6 +3114,8 @@ export def _ydx-build-remote-bisync-script [
   --resync                # Force --resync --resync-mode newer on peer
   --dry-run               # Preview peer bisync without modifying files or listings
   --force                 # Bypass active remote sync.lock and bisync safety checks
+  --force-bisync          # Pass --force to rclone bisync only while still enforcing remote sync.lock
+  --sync-from-remote      # Mirror remote cloud state into peer dir via rclone sync when remote is empty
 ]: nothing -> string {
   let rel_q = $rel_dir | to json
   let rem_src_q = (_ydx-remote-join $remote $rel_dir) | to json
@@ -3045,6 +3124,8 @@ export def _ydx-build-remote-bisync-script [
   let resync_flag = if $resync { 'true' } else { 'false' }
   let dry_flag = if $dry_run { 'true' } else { 'false' }
   let force_flag = if $force { 'true' } else { 'false' }
+  let force_bisync_flag = if ($force or $force_bisync) { 'true' } else { 'false' }
+  let sync_from_remote_flag = if $sync_from_remote { 'true' } else { 'false' }
 
   [
     $"let rel_dir = ($rel_q)"
@@ -3054,6 +3135,8 @@ export def _ydx-build-remote-bisync-script [
     $"let resync_flag = ($resync_flag)"
     $"let dry_run = ($dry_flag)"
     $"let force = ($force_flag)"
+    $"let force_bisync = ($force_bisync_flag)"
+    $"let sync_from_remote = ($sync_from_remote_flag)"
     'let extra_bins = [($env.HOME | path join ".cargo" "bin") "/usr/local/bin"]'
     'let eff_path = ($extra_bins | append $env.PATH | uniq)'
     'let local_root = ($env.HOME | path join "Yandex.Disk")'
@@ -3088,13 +3171,27 @@ export def _ydx-build-remote-bisync-script [
     '  let prep = ($prep_out.stdout | from json)'
     '  try {'
     '    if (not $dry_run) { with-env { PATH: $eff_path } { ^rclone mkdir $remote_src | complete | ignore } }'
-    '    let base_args = ["bisync" $dest_dir $remote_src "--workdir" $prep.workdir "--filters-file" $prep.filters_file "--compare" "size,modtime" "--ignore-listing-checksum" "--conflict-resolve" "newer" "--conflict-loser" "num" "--conflict-suffix" "conflict" "--max-delete" "100" "--resilient" "--recover" "--max-lock" "50m" "--yandex-upload-wait" "2s" "--no-update-dir-modtime" "--skip-links" "--checkers" "16" "--transfers" "4" "--tpslimit" "10" "--tpslimit-burst" "20" "--stats" "200ms" "--stats-one-line" "--stats-log-level" "NOTICE" "--use-json-log"]'
-    '    let r_args = if $prep.needs_resync { $base_args | append ["--resync" "--resync-mode" "newer"] } else { $base_args }'
-    '    let d_args = if $dry_run { $r_args | append "--dry-run" } else { $r_args }'
-    '    let args = if $force { $d_args | append "--force" } else { $d_args }'
-    '    let rc_code = (with-env { PATH: $eff_path } { try { ^rclone ...$args o> /dev/null; 0 } catch { $env.LAST_EXIT_CODE? | default 1 } })'
-    '    print ({ ok: ($rc_code == 0), exit_code: $rc_code, dest_dir: $dest_dir, resync: $prep.needs_resync, source: $prep.source } | to json --raw)'
-    '    if $rc_code != 0 { exit $rc_code }'
+    '    if $sync_from_remote {'
+    '      let base_sargs = ["sync" $remote_src $dest_dir "--filter-from" $prep.filters_file "--stats" "200ms" "--stats-one-line" "--stats-log-level" "NOTICE" "--use-json-log"]'
+    '      let sargs = if $dry_run { $base_sargs | append "--dry-run" } else { $base_sargs }'
+    '      let rc_code = (with-env { PATH: $eff_path } { try { ^rclone ...$sargs o> /dev/null; 0 } catch { $env.LAST_EXIT_CODE? | default 1 } })'
+    '      if ($rc_code == 0) and (not $dry_run) {'
+    '        for sfx in [".path1.lst" ".path2.lst" ".path1.lst-new" ".path2.lst-new"] {'
+    '          let lp = ($here_workdir | path join ($prep.sub_base + $sfx))'
+    '          if ($lp | path exists) { rm --force $lp }'
+    '        }'
+    '      }'
+    '      print ({ ok: ($rc_code == 0), exit_code: $rc_code, dest_dir: $dest_dir, resync: false, source: "sync_from_remote" } | to json --raw)'
+    '      if $rc_code != 0 { exit $rc_code }'
+    '    } else {'
+    '      let base_args = ["bisync" $dest_dir $remote_src "--workdir" $prep.workdir "--filters-file" $prep.filters_file "--compare" "size,modtime" "--ignore-listing-checksum" "--conflict-resolve" "newer" "--conflict-loser" "num" "--conflict-suffix" "conflict" "--max-delete" "100" "--resilient" "--recover" "--max-lock" "50m" "--yandex-upload-wait" "2s" "--no-update-dir-modtime" "--skip-links" "--checkers" "16" "--transfers" "4" "--tpslimit" "10" "--tpslimit-burst" "20" "--stats" "200ms" "--stats-one-line" "--stats-log-level" "NOTICE" "--use-json-log"]'
+    '      let r_args = if $prep.needs_resync { $base_args | append ["--resync" "--resync-mode" "newer"] } else { $base_args }'
+    '      let d_args = if $dry_run { $r_args | append "--dry-run" } else { $r_args }'
+    '      let args = if $force_bisync { $d_args | append "--force" } else { $d_args }'
+    '      let rc_code = (with-env { PATH: $eff_path } { try { ^rclone ...$args o> /dev/null; 0 } catch { $env.LAST_EXIT_CODE? | default 1 } })'
+    '      print ({ ok: ($rc_code == 0), exit_code: $rc_code, dest_dir: $dest_dir, resync: $prep.needs_resync, source: $prep.source } | to json --raw)'
+    '      if $rc_code != 0 { exit $rc_code }'
+    '    }'
     '  } finally {'
     '    if ($prep.temp_dir | is-not-empty) and ($prep.temp_dir | path exists) { rm -rf $prep.temp_dir }'
     '  }'
@@ -3149,6 +3246,95 @@ def _ydx-run-remote-bisync [
     exit_code: $res.exit_code
     duration_sec: $dur
     error: $err_msg
+  }
+}
+
+# Build a self-contained Nushell script executed inside a peer's synced objective directory.
+export def _ydx-build-remote-cmd-script [
+  rel_dir: string    # Normalized relative folder path under ~/Yandex.Disk
+  remote_cmd: string # Verbatim Nushell command or pipeline to execute
+]: nothing -> string {
+  let rel_q = $rel_dir | to json
+  [
+    $"let rel_dir = ($rel_q)"
+    'let dest_dir = ($env.HOME | path join "Yandex.Disk" $rel_dir)'
+    'if not ($dest_dir | path exists) {'
+    '  error make { msg: $"Remote objective directory does not exist: ($dest_dir)" }'
+    '}'
+    'cd $dest_dir'
+    $remote_cmd
+  ] | str join (char nl)
+}
+
+# Build SSH argument vector and transport mode for `_ydx-run-remote-cmd`.
+# When an interactive TTY is present and the base64 script fits safely in argv, allocate a remote PTY (`-t`)
+# without piping stdin so `/dev/tty`, live TUI/ETA bars, and Ctrl-C propagation work cleanly.
+export def _ydx-build-remote-cmd-ssh-args [
+  user: string          # SSH username
+  ip: string            # Resolved peer IP address
+  remote_script: string # Script built by _ydx-build-remote-cmd-script
+  --tty                 # Allocate a remote PTY via `ssh -t` and base64-encoded launcher
+]: nothing -> record<use_stdin: bool, args: list<string>> {
+  let b64 = $remote_script | encode utf-8 | encode base64
+  let use_pty = $tty and (($b64 | str length) <= 65536)
+  if $use_pty {
+    let launcher = 'let f = (mktemp --suffix .nu); "' + $b64 + '" | decode base64 | decode utf-8 | save -f $f; try { ^$nu.current-exe --config ($env.HOME | path join ".config" "nushell" "config.nu") --env-config ($env.HOME | path join ".config" "nushell" "env.nu") $f } finally { rm -f $f }'
+    {
+      use_stdin: false
+      args: ["-t" "-o" "BatchMode=yes" "-o" "ConnectTimeout=10" "-o" "LogLevel=ERROR" "--" ($user + "@" + $ip) $launcher]
+    }
+  } else {
+    let launcher = 'let s = (open --raw /dev/stdin); let f = (mktemp --suffix .nu); $s | save -f $f; try { ^$nu.current-exe --config ($env.HOME | path join ".config" "nushell" "config.nu") --env-config ($env.HOME | path join ".config" "nushell" "env.nu") $f } finally { rm -f $f }'
+    {
+      use_stdin: true
+      args: ["-o" "BatchMode=yes" "-o" "ConnectTimeout=10" "--" ($user + "@" + $ip) $launcher]
+    }
+  }
+}
+
+# Execute a post-sync Nushell script on a peer over SSH with live terminal output streaming.
+def _ydx-run-remote-cmd [
+  target: record        # { alias, hostname }
+  ip: string            # Resolved peer IP address
+  user: string          # SSH username
+  remote_script: string # Script built by _ydx-build-remote-cmd-script
+]: nothing -> record {
+  let start_ts = date now
+  let cmd_runner = $env.YDX_TEST_SSH_CMD_RUNNER? | default "" | str trim
+  let fallback_runner = $env.YDX_TEST_SSH_RUNNER? | default "" | str trim
+  let test_runner = if ($cmd_runner | is-not-empty) { $cmd_runner } else { $fallback_runner }
+
+  let exit_code = if ($test_runner | is-not-empty) {
+    try {
+      $remote_script | ^$test_runner $user $ip $target.alias $target.hostname "remote-cmd"
+      0
+    } catch {
+      $env.LAST_EXIT_CODE? | default 1
+    }
+  } else {
+    if ($user | str trim | is-empty) {
+      return-error ("SSH username is empty for peer '" + $target.alias + "' (" + $ip + "); pass --user or set USER.")
+    }
+    let has_tty = (is-terminal --stdin) and (is-terminal --stdout)
+    let ssh_spec = _ydx-build-remote-cmd-ssh-args $user $ip $remote_script --tty=$has_tty
+    try {
+      if $ssh_spec.use_stdin {
+        $remote_script | ^ssh ...$ssh_spec.args
+      } else {
+        ^ssh ...$ssh_spec.args
+      }
+      0
+    } catch {
+      $env.LAST_EXIT_CODE? | default 1
+    }
+  }
+
+  let dur = ((date now) - $start_ts) / 1sec | math round --precision 2
+  {
+    ok: ($exit_code == 0)
+    exit_code: $exit_code
+    duration_sec: $dur
+    error: (if $exit_code == 0 { "" } else { $"remote command exited with code ($exit_code)" })
   }
 }
 
@@ -3584,11 +3770,91 @@ def _ydx-ui-run-with-bar [
   }
 }
 
+# Run read-only preflight checks for `ydx sync here` without creating dirs or acquiring sync.lock.
+export def _ydx-preflight-here [
+  host?: string              # Peer alias or canonical hostname
+  --all (-a)                 # Target all peer hosts
+  --local-only (-l)          # Local-only mode (skip peer/IP/SSH user checks)
+  --force (-f)               # Bypass native yandex-disk daemon guard
+  --allow-missing-dir        # Validate dir relative to local_dir even if not yet created
+  --user (-u): string = ""   # SSH username override
+  --dir: string = ""         # Target subfolder path (defaults to $env.PWD)
+  --local-dir: string = ""   # Override local Yandex.Disk root directory
+  --config-path: string = "" # Override yandex-disk config.cfg path
+  --state-dir: string = ""   # Override machine-local state directory
+  --ips-path: string = ""    # Override ips.json path
+  --hostname: string = ""    # Override current hostname (for testing)
+]: nothing -> record {
+  let eff_local = if ($local_dir | is-empty) { _ydx-default-local-dir } else { $local_dir | path expand }
+  let eff_config = if ($config_path | is-empty) { _ydx-default-config-path } else { $config_path | path expand }
+  let eff_state = if ($state_dir | is-empty) { _ydx-default-state-dir } else { $state_dir | path expand }
+  let eff_ips = if ($ips_path | is-not-empty) { $ips_path } else { $env.MY_ENV_VARS?.ips? | default "" }
+  let eff_user = if ($user | str trim | is-not-empty) { $user | str trim } else { $env.USER? | default "" }
+  let eff_host = if ($hostname | str trim | is-not-empty) {
+    $hostname | str trim
+  } else {
+    try { sys host | get hostname } catch { "unknown" }
+  }
+
+  if (not $force) and (_ydx-daemon-running) {
+    return-error "Native yandex-disk daemon is active. Run 'ydx sync disable-daemon' or pass --force."
+  }
+
+  let lock_status = _ydx-check-lock $eff_state
+  if $lock_status.active {
+    return-error $"ydx sync is already running with active PID ($lock_status.pid); retry after it finishes."
+  }
+
+  let root = $eff_local | path expand | str trim --right --char "/"
+  let raw_target = if ($dir | str trim | is-empty) { $env.PWD } else { $dir }
+  let abs = $raw_target | path expand | str trim --right --char "/"
+  let dir_info = if $allow_missing_dir and (not ($abs | path exists)) {
+    if $abs == $root {
+      return-error "Current directory is the sync root itself. Run 'ydx sync' for a full sync."
+    }
+    if not ($abs | str starts-with $"($root)/") {
+      return-error $"Directory '($abs)' is outside sync root '($root)'."
+    }
+    { abs_dir: $abs, rel_dir: (_ydx-normalize-rel-path $abs $root) }
+  } else {
+    _ydx-resolve-here-dir $dir $eff_local
+  }
+
+  let exclude_dirs = _ydx-parse-exclude-dirs $eff_config
+  let full_filters = _ydx-build-filters-content $exclude_dirs
+  if (_ydx-is-path-excluded $dir_info.rel_dir $full_filters) {
+    return-error $"Directory '($dir_info.rel_dir)' is excluded by filters.txt."
+  }
+
+  let targets = _ydx-resolve-here-targets ($host | default "") $eff_host --all=$all --local-only=$local_only
+  let peers = $targets | each { |t|
+    let ip = _ydx-resolve-host-ip $t.hostname $eff_ips
+    { alias: $t.alias, hostname: $t.hostname, ip: $ip }
+  }
+  if ($peers | is-not-empty) and ($eff_user | is-empty) and ($env.YDX_TEST_SSH_RUNNER? | default "" | str trim | is-empty) {
+    return-error "SSH username is empty; pass --user or set USER."
+  }
+
+  {
+    ok: true
+    dir_info: $dir_info
+    exclude_dirs: $exclude_dirs
+    resolved_targets: $peers
+    eff_local: $eff_local
+    eff_config: $eff_config
+    eff_state: $eff_state
+    eff_ips: $eff_ips
+    eff_user: $eff_user
+    eff_host: $eff_host
+  }
+}
+
 # Run folder-scoped two-way rclone bisync on the current subfolder, then on target peer workstation(s).
 export def "ydx sync here" [
   host?: string@_ydx-complete-peer-hosts # Peer alias from yandex_sync_hosts (defaults to yandex_sync_default_host or first peer)
   --all (-a)                             # Run two-way bisync on all other peer machines
   --local-only (-l)                      # Two-way bisync current folder with Yandex only (skip remote SSH)
+  --remote-cmd (-c): string = ""         # Nushell command/pipeline to run in peer objective dir after remote bisync
   --resync                               # Force --resync --resync-mode newer on local (and remote) folder
   --dry-run (-n)                         # Preview local and remote bisync without modifying files or listings
   --force (-f)                           # Bypass native yandex-disk daemon guard and lock/safety checks
@@ -3602,41 +3868,25 @@ export def "ydx sync here" [
   --ips-path: string = ""                # Override ips.json path
   --hostname: string = ""                # Override current hostname (for testing)
 ]: nothing -> record {
-  let eff_local = if ($local_dir | is-empty) { _ydx-default-local-dir } else { $local_dir | path expand }
-  let eff_config = if ($config_path | is-empty) { _ydx-default-config-path } else { $config_path | path expand }
-  let eff_state = if ($state_dir | is-empty) { _ydx-default-state-dir } else { $state_dir | path expand }
-  let eff_ips = if ($ips_path | is-not-empty) { $ips_path } else { $env.MY_ENV_VARS?.ips? | default "" }
-  let eff_user = if ($user | str trim | is-not-empty) { $user | str trim } else { $env.USER? | default "" }
-  let eff_host = if ($hostname | str trim | is-not-empty) {
-    $hostname | str trim
-  } else {
-    try { sys host | get hostname } catch { "unknown" }
-  }
+  let pf = _ydx-preflight-here ($host | default "") --all=$all --local-only=$local_only --force=$force --user $user --dir $dir --local-dir $local_dir --config-path $config_path --state-dir $state_dir --ips-path $ips_path --hostname $hostname
+  let eff_state = $pf.eff_state
+  let eff_user = $pf.eff_user
+  let dir_info = $pf.dir_info
+  let exclude_dirs = $pf.exclude_dirs
+  let resolved_targets = $pf.resolved_targets
   let log_file = $eff_state | path join "rclone-bisync.log"
   let main_workdir = $eff_state | path join "bisync-workdir"
   let here_workdir = $eff_state | path join "here-bisync-workdir"
   let mode = "bisync"
 
-  if (not $force) and (_ydx-daemon-running) {
-    return-error "Native yandex-disk daemon is active. Run 'ydx sync disable-daemon' or pass --force."
-  }
-
-  let dir_info = _ydx-resolve-here-dir $dir $eff_local
-  let exclude_dirs = _ydx-parse-exclude-dirs $eff_config
-  let full_filters = _ydx-build-filters-content $exclude_dirs
-  if (_ydx-is-path-excluded $dir_info.rel_dir $full_filters) {
-    return-error $"Directory '($dir_info.rel_dir)' is excluded by filters.txt."
-  }
-
-  let targets = _ydx-resolve-here-targets ($host | default "") $eff_host --all=$all --local-only=$local_only
-  let resolved_targets = $targets | each { |t|
-    let ip = _ydx-resolve-host-ip $t.hostname $eff_ips
-    { alias: $t.alias, hostname: $t.hostname, ip: $ip }
-  }
-
   let scoped_filters = _ydx-build-folder-filters $dir_info.rel_dir $exclude_dirs
   let remote_dst = _ydx-remote-join $remote $dir_info.rel_dir
-  let total_steps = 1 + ($resolved_targets | length)
+  let has_remote_cmd = ($remote_cmd | str trim | is-not-empty)
+  let total_steps = if $has_remote_cmd and ($resolved_targets | is-not-empty) {
+    1 + (2 * ($resolved_targets | length))
+  } else {
+    1 + ($resolved_targets | length)
+  }
   let dry_badge = if $dry_run { " · DRY-RUN" } else { "" }
   let active_style = if $dry_run { "yellow" } else { "cyan" }
   let done_style = if $dry_run { "yellow" } else { "green" }
@@ -3655,7 +3905,7 @@ export def "ydx sync here" [
     return-error $"ydx sync is already running with active PID ($lock.pid); retry after it finishes."
   }
 
-  try {
+  let bisync_out = try {
     let prep = _ydx-prepare-here-bisync $dir_info.abs_dir $remote_dst $dir_info.rel_dir $scoped_filters $main_workdir $here_workdir --resync=$resync --dry-run=$dry_run
     try {
       let resync_tag = if $prep.needs_resync { " (resync)" } else { "" }
@@ -3676,7 +3926,32 @@ export def "ydx sync here" [
         _ydx-ui-run-with-bar $step1_label {
           let r = do { ^rclone ...$run_args e> $step1_log } | complete
           let err_body = try { open --raw $step1_log } catch { "" }
-          { exit_code: $r.exit_code, stdout: $r.stdout, stderr: $err_body }
+          let res1 = if (not $force) and (_ydx-is-all-files-changed-abort $r.exit_code $err_body) {
+            let retry_args = $run_args | append "--force"
+            let r2 = do { ^rclone ...$retry_args e> $step1_log } | complete
+            let err_body2 = try { open --raw $step1_log } catch { "" }
+            { exit_code: $r2.exit_code, stdout: $r2.stdout, stderr: $err_body2 }
+          } else {
+            { exit_code: $r.exit_code, stdout: $r.stdout, stderr: $err_body }
+          }
+          let empty_side = _ydx-is-empty-listing-abort $res1.exit_code $res1.stderr
+          if $empty_side == "path1" {
+            let base_sync_args = ["sync" $dir_info.abs_dir $remote_dst "--filter-from" $prep.filters_file "--stats" "200ms" "--stats-log-level" "NOTICE" "--use-json-log"]
+            let sync_args = if $dry_run { $base_sync_args | append "--dry-run" } else { $base_sync_args }
+            let rs = do { ^rclone ...$sync_args e> $step1_log } | complete
+            let rs_err = try { open --raw $step1_log } catch { "" }
+            if ($rs.exit_code == 0) and (not $dry_run) {
+              _ydx-clear-here-listings $here_workdir $prep.sub_base
+            }
+            { exit_code: $rs.exit_code, stdout: $rs.stdout, stderr: $rs_err }
+          } else if $empty_side == "path2" {
+            let resync_args = _ydx-build-folder-rclone-args $dir_info.abs_dir $remote_dst $prep.filters_file $prep.workdir --resync --dry-run=$dry_run --force=$force | append ["--stats" "200ms" "--stats-log-level" "NOTICE" "--use-json-log"]
+            let r_rs = do { ^rclone ...$resync_args e> $step1_log } | complete
+            let r_rs_err = try { open --raw $step1_log } catch { "" }
+            { exit_code: $r_rs.exit_code, stdout: $r_rs.stdout, stderr: $r_rs_err }
+          } else {
+            $res1
+          }
         } --stats-log $step1_log --style $active_style --speed-icon "⇅" --local-path $dir_info.abs_dir --quiet=$quiet
       } finally {
         rm --force $step1_log
@@ -3687,10 +3962,11 @@ export def "ydx sync here" [
       if $rc.exit_code != 0 {
         let err_text = $rc.stderr | str trim
         _ydx-append-log $log_file $"ydx sync here FAILED local ($mode) '($dir_info.rel_dir)' exit=($rc.exit_code): ($err_text)"
+        let display_err = _ydx-extract-rclone-error $err_text
         let fail_pct = $step1_prog.pct | default 0
         let fail_sfx = _ydx-format-progress-suffix $step1_prog --duration-sec $local_dur --speed-icon $step1_prog.dir_icon
         _ydx-ui-progress $"✗ ($step1_label) \(exit=($rc.exit_code), ($local_dur)s\)" --completed $fail_pct --total 100 --style "red" --suffix $fail_sfx --quiet=$quiet
-        return-error $"Local rclone ($mode) failed for '($dir_info.rel_dir)' \(exit=($rc.exit_code)\): ($err_text)"
+        return-error $"Local rclone ($mode) failed for '($dir_info.rel_dir)' \(exit=($rc.exit_code)\): ($display_err)"
       }
       let ok_sfx = _ydx-format-progress-suffix $step1_prog --succeeded --duration-sec $local_dur --speed-icon $step1_prog.dir_icon
       _ydx-ui-progress $"✓ ($step1_label) \(($local_dur)s\)" --completed 100 --total 100 --style $done_style --suffix $ok_sfx --quiet=$quiet
@@ -3704,7 +3980,25 @@ export def "ydx sync here" [
           let peer_label = $"Step ($step_idx)/($total_steps) Remote bisync (_ydx-rich-escape $t.alias)"
           let peer_log = mktemp --suffix .ydx-stats
           let pull_out = try {
-            let res = _ydx-ui-run-with-bar $peer_label { _ydx-run-remote-bisync $t $t.ip $eff_user $remote_script --stats-log $peer_log } --stats-log $peer_log --style $active_style --speed-icon "⇅" --quiet=$quiet
+            let res = _ydx-ui-run-with-bar $peer_label {
+              let r1 = _ydx-run-remote-bisync $t $t.ip $eff_user $remote_script --stats-log $peer_log
+              let r_peer = if (not $force) and (not $r1.ok) and (_ydx-is-all-files-changed-abort $r1.exit_code $r1.error) {
+                let retry_script = _ydx-build-remote-bisync-script $dir_info.rel_dir $remote $scoped_filters --resync=$resync --dry-run=$dry_run --force=$force --force-bisync
+                _ydx-run-remote-bisync $t $t.ip $eff_user $retry_script --stats-log $peer_log
+              } else {
+                $r1
+              }
+              let rem_empty = _ydx-is-empty-listing-abort $r_peer.exit_code $r_peer.error
+              if (not $r_peer.ok) and ($rem_empty == "path1") {
+                let retry_pull = _ydx-build-remote-bisync-script $dir_info.rel_dir $remote $scoped_filters --resync --dry-run=$dry_run --force=$force
+                _ydx-run-remote-bisync $t $t.ip $eff_user $retry_pull --stats-log $peer_log
+              } else if (not $r_peer.ok) and ($rem_empty == "path2") {
+                let retry_mirror = _ydx-build-remote-bisync-script $dir_info.rel_dir $remote $scoped_filters --sync-from-remote --dry-run=$dry_run --force=$force
+                _ydx-run-remote-bisync $t $t.ip $eff_user $retry_mirror --stats-log $peer_log
+              } else {
+                $r_peer
+              }
+            } --stats-log $peer_log --style $active_style --speed-icon "⇅" --quiet=$quiet
             let p_txt = try { open --raw $peer_log } catch { "" }
             { tr: $res, prog: (_ydx-parse-rclone-progress $p_txt) }
           } finally {
@@ -3723,39 +4017,118 @@ export def "ydx sync here" [
         }
       }
 
-      let ok_count = $target_results | where ok | length
-      let total_targets = $target_results | length
-      let peer_summary = if $total_targets == 0 { "local-only" } else { $"($ok_count)/($total_targets) ok" }
-      _ydx-append-log $log_file $"ydx sync here ($mode) resync=($prep.needs_resync) source=($prep.source) dry_run=($dry_run) '($dir_info.rel_dir)' local_dur=($local_dur)s peers=($ok_count)/($total_targets)"
-
-      let failed = $target_results | where { |tr| not $tr.ok }
-      if ($failed | is-not-empty) {
-        let summary = $failed | each { |f| $"($f.alias) \(($f.ip)\): ($f.error)" } | str join "; "
-        let fail_body = $"Folder: ($dir_info.rel_dir)\nMode: ($mode)($resync_tag)($dry_badge)\nBaseline: ($prep.source)\nLocal: ($local_dur)s\nPeers: ($peer_summary)\nError: ($summary)"
-        _ydx-ui-panel $fail_body "ydx sync here Failed" --border-style red --quiet=$quiet
-        return-error $"Local bisync succeeded for '($dir_info.rel_dir)', but remote bisync failed on: ($summary)"
-      }
-
-      let panel_title = if $dry_run { "ydx sync here Dry-Run Complete" } else { "ydx sync here Complete" }
-      let panel_style = if $dry_run { "yellow" } else { "green" }
-      let ok_body = $"Folder: ($dir_info.rel_dir)\nMode: ($mode)($resync_tag)($dry_badge)\nBaseline: ($prep.source)\nLocal: ($local_dur)s\nPeers: ($peer_summary)"
-      _ydx-ui-panel $ok_body $panel_title --border-style $panel_style --quiet=$quiet
-
       {
-        rel_dir: $dir_info.rel_dir
-        mode: $mode
         resync: $prep.needs_resync
         baseline_source: $prep.source
-        dry_run: $dry_run
-        local_ok: true
-        local_duration_sec: $local_dur
-        targets: $target_results
+        resync_tag: $resync_tag
+        local_dur: $local_dur
+        target_results: $target_results
       }
     } finally {
       if ($prep.temp_dir | is-not-empty) and ($prep.temp_dir | path exists) { rm -rf $prep.temp_dir }
     }
   } finally {
     _ydx-release-lock $lock.lock_file $lock.pid
+  }
+
+  # Local sync.lock is now released before executing potentially long-running remote commands.
+  if $has_remote_cmd and $local_only {
+    _ydx-ui-print "[yellow]Note:[/] --local-only set; skipping --remote-cmd." "Note: --local-only set; skipping --remote-cmd." --quiet=$quiet
+  }
+
+  mut final_targets = $bisync_out.target_results
+  if $has_remote_cmd and ($bisync_out.target_results | is-not-empty) {
+    let cmd_script = _ydx-build-remote-cmd-script $dir_info.rel_dir $remote_cmd
+    let safe_cmd = _ydx-rich-escape $remote_cmd
+    mut cmd_step = 1 + ($bisync_out.target_results | length)
+    mut updated_targets = []
+    for tr in $bisync_out.target_results {
+      $cmd_step = $cmd_step + 1
+      let safe_alias = _ydx-rich-escape $tr.alias
+      if not $tr.ok {
+        $updated_targets = ($updated_targets | append ($tr | merge {
+          bisync_ok: false
+          remote_cmd_ok: false
+          remote_cmd_skipped: true
+          remote_cmd_dry_run: false
+          remote_cmd_exit_code: null
+          remote_cmd_duration_sec: 0.0
+          remote_cmd_error: "skipped: remote bisync failed"
+        }))
+      } else if $dry_run {
+        let preview_plain = $"[dry-run] Step ($cmd_step)/($total_steps) Would run on ($tr.alias) in ~/Yandex.Disk/($dir_info.rel_dir): ($remote_cmd)"
+        let preview_markup = $"[yellow]\\[dry-run][/] Step ($cmd_step)/($total_steps) Would run on [bold]($safe_alias)[/] in ~/Yandex.Disk/($safe_rel): [dim]($safe_cmd)[/]"
+        _ydx-ui-print $preview_markup $preview_plain --quiet=$quiet
+        $updated_targets = ($updated_targets | append ($tr | merge {
+          bisync_ok: true
+          remote_cmd_ok: true
+          remote_cmd_skipped: false
+          remote_cmd_dry_run: true
+          remote_cmd_exit_code: 0
+          remote_cmd_duration_sec: 0.0
+          remote_cmd_error: ""
+        }))
+      } else {
+        _ydx-ui-rule $"Step ($cmd_step)/($total_steps) Remote cmd ($safe_alias) · ($safe_rel)" --style "bold magenta" --quiet=$quiet
+        let cmd_res = _ydx-run-remote-cmd { alias: $tr.alias, hostname: $tr.hostname } $tr.ip $eff_user $cmd_script
+        if $cmd_res.ok {
+          _ydx-ui-print $"[bold green]✓[/] Remote cmd ($safe_alias) \(($cmd_res.duration_sec)s\)" $"✓ Remote cmd ($tr.alias) (($cmd_res.duration_sec)s)" --quiet=$quiet
+        } else {
+          _ydx-append-log $log_file ("ydx sync here FAILED remote-cmd '" + $dir_info.rel_dir + "' on " + $tr.alias + " (" + $tr.ip + "): " + $cmd_res.error)
+          _ydx-ui-print $"[bold red]✗[/] Remote cmd ($safe_alias) \(exit=($cmd_res.exit_code), ($cmd_res.duration_sec)s\)" $"✗ Remote cmd ($tr.alias) (exit=($cmd_res.exit_code), ($cmd_res.duration_sec)s)" --quiet=$quiet
+        }
+        $updated_targets = ($updated_targets | append ($tr | merge {
+          bisync_ok: true
+          remote_cmd_ok: $cmd_res.ok
+          remote_cmd_skipped: false
+          remote_cmd_dry_run: false
+          remote_cmd_exit_code: $cmd_res.exit_code
+          remote_cmd_duration_sec: $cmd_res.duration_sec
+          remote_cmd_error: $cmd_res.error
+          ok: ($tr.ok and $cmd_res.ok)
+          error: (if $cmd_res.ok { "" } else { $cmd_res.error })
+        }))
+      }
+    }
+    $final_targets = $updated_targets
+  }
+
+  let ok_count = $final_targets | where ok | length
+  let total_targets = $final_targets | length
+  let peer_summary = if $total_targets == 0 { "local-only" } else { $"($ok_count)/($total_targets) ok" }
+  _ydx-append-log $log_file $"ydx sync here ($mode) resync=($bisync_out.resync) source=($bisync_out.baseline_source) dry_run=($dry_run) '($dir_info.rel_dir)' local_dur=($bisync_out.local_dur)s peers=($ok_count)/($total_targets)"
+
+  let failed = $final_targets | where { |tr| not $tr.ok }
+  if ($failed | is-not-empty) {
+    let summary = $failed | each { |f| $"($f.alias) \(($f.ip)\): (_ydx-extract-rclone-error $f.error)" } | str join "; "
+    _ydx-append-log $log_file $"ydx sync here FAILED remote '($dir_info.rel_dir)': ($summary)"
+    let fail_body = $"Folder: ($dir_info.rel_dir)\nMode: ($mode)($bisync_out.resync_tag)($dry_badge)\nBaseline: ($bisync_out.baseline_source)\nLocal: ($bisync_out.local_dur)s\nPeers: ($peer_summary)\nError: ($summary)"
+    _ydx-ui-panel $fail_body "ydx sync here Failed" --border-style red --quiet=$quiet
+    return-error $"Local bisync succeeded for '($dir_info.rel_dir)', but remote step failed on: ($summary)"
+  }
+
+  let panel_title = if $dry_run { "ydx sync here Dry-Run Complete" } else { "ydx sync here Complete" }
+  let panel_style = if $dry_run { "yellow" } else { "green" }
+  let ok_body = $"Folder: ($dir_info.rel_dir)\nMode: ($mode)($bisync_out.resync_tag)($dry_badge)\nBaseline: ($bisync_out.baseline_source)\nLocal: ($bisync_out.local_dur)s\nPeers: ($peer_summary)"
+  _ydx-ui-panel $ok_body $panel_title --border-style $panel_style --quiet=$quiet
+
+  let base_rec = {
+    rel_dir: $dir_info.rel_dir
+    mode: $mode
+    resync: $bisync_out.resync
+    baseline_source: $bisync_out.baseline_source
+    dry_run: $dry_run
+    local_ok: true
+    local_duration_sec: $bisync_out.local_dur
+    targets: $final_targets
+  }
+  if $has_remote_cmd {
+    $base_rec | merge {
+      remote_cmd: $remote_cmd
+      remote_cmd_skipped: $local_only
+    }
+  } else {
+    $base_rec
   }
 }
 
