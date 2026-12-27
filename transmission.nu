@@ -45,6 +45,24 @@ export def "t reload" [] {
   sudo systemctl reload-or-restart transmission-daemon
 }
 
+# Parse raw `transmission-remote -l` stdout into structured torrent rows,
+# preserving full verbatim torrent names containing multiple consecutive spaces.
+export def _t-parse-list [
+  raw: string # Raw stdout from `transmission-remote -l`
+]: nothing -> list<record> {
+  let row_re = '^\s*(?<ID>\d+\*?)\s+(?<Done>\S+)\s+(?<Have>None|\d+(?:\.\d+)?\s+\S+)\s+(?<ETA>Done|Unknown|n/a|N/A|-|\d+\s+\S+(?:\s+\d+\s+\S+)*)\s+(?<Up>\d+(?:\.\d+)?)\s+(?<Down>\d+(?:\.\d+)?)\s+(?<Ratio>\S+)\s+(?<Status>.+?)\s{2,}(?<Name>.+)$'
+  $raw
+  | lines
+  | where { |line|
+      let trimmed = ($line | str trim)
+      ($trimmed | is-not-empty) and (not ($trimmed | str starts-with "ID")) and (not ($trimmed | str starts-with "Sum:"))
+    }
+  | each { |line|
+      $line | parse --regex $row_re | get -o 0
+    }
+  | compact
+}
+
 #transmission list
 export def "t list" [] {
   let res = (do { transmission-remote -n 'transmission:transmission' -l } | complete)
@@ -52,25 +70,26 @@ export def "t list" [] {
     print $"(ansi red)Transmission daemon is not responding. Ensure it is started via 't start'.(ansi reset)"
     return []
   }
-  $res.stdout 
-  | from ssv 
-  | default-table 
-  | drop
+  let rows = (_t-parse-list $res.stdout)
+  if ($rows | is-empty) {
+    return []
+  }
+  $rows
   | reject Ratio
   | update Have {|c| try {$c.Have | into filesize} catch {$c.Have}}
   | update Status {|c|
-  		match $c.Status {
-  			"Stopped" => {$"(ansi red)($c.Status)(ansi reset)"},
-  			"Downloading" => {$"(ansi green)($c.Status)(ansi reset)"},
-  			"Seeding" => {$"(ansi cyan)($c.Status)(ansi reset)"},
-  			"Paused" => {$"(ansi orange)($c.Status)(ansi reset)"},
-  			"Queued" => {$"(ansi yellow)($c.Status)(ansi reset)"},
-  			"Idle" => {$"(ansi blue)($c.Status)(ansi reset)"},
-  			_ => {$c.Status},
-  		}
+      match $c.Status {
+        "Stopped" => {$"(ansi red)($c.Status)(ansi reset)"},
+        "Downloading" | "Up & Down" => {$"(ansi green)($c.Status)(ansi reset)"},
+        "Seeding" => {$"(ansi cyan)($c.Status)(ansi reset)"},
+        "Paused" => {$"(ansi orange)($c.Status)(ansi reset)"},
+        "Queued" | "Verifying" | "Will Verify" => {$"(ansi yellow)($c.Status)(ansi reset)"},
+        "Idle" => {$"(ansi blue)($c.Status)(ansi reset)"},
+        _ => {$c.Status},
+      }
     }
-  | update Up {|c| $c.Up | into float}
-  | update Down {|c| $c.Down | into float}
+  | update Up {|c| try { $c.Up | into float } catch { 0.0 }}
+  | update Down {|c| try { $c.Down | into float } catch { 0.0 }}
   | update Up {|c|
   		if $c.Up > 0 {
  			$"(ansi cyan)($c.Up)(ansi reset)"
@@ -395,11 +414,10 @@ export def "t start-torrent" [
 
 #start all torrents
 export def "t start-all-torrents" [] {
-  t list 
-  | drop 1 
-  | get ID 
-  | each {|id|
-      transmission-remote -t $id -n 'transmission:transmission' -s
+  t list
+  | _t-targets
+  | each {|target|
+      transmission-remote -t $target.id -n 'transmission:transmission' -s
     }
 }
 
@@ -412,10 +430,9 @@ export def "t stop-torrent" [
 
 #stop all torrents
 export def "t stop-all-torrents" [] {
-  t list 
-  | drop 1 
-  | get ID 
-  | each {|id|
-      transmission-remote -t $id -n 'transmission:transmission' -S
+  t list
+  | _t-targets
+  | each {|target|
+      transmission-remote -t $target.id -n 'transmission:transmission' -S
     }
 }

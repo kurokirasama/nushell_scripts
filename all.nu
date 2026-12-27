@@ -7,6 +7,7 @@ export use ./date_formats.nu *
 export use ./linecast_completions.nu *
 export use ./aliases.nu *
 export use ./string_manipulation.nu *
+export use ./progress_bar.nu *
 export use ./table_manipulation.nu *
 export use ./files.nu *
 export use ./crypt.nu *

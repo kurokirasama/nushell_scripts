@@ -161,27 +161,30 @@ export def --wrapped "7z max" [
   7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on $"($filename | path parse | get stem).7z" ...$rest
 }
 
+# Normalize piped table/record/list/string file inputs into trimmed ANSI-free paths.
+def _files-extract-pipe-paths [raw: any]: nothing -> list<string> {
+  _pb-normalize-items $raw
+  | each { |it|
+      if (($it | describe) | str starts-with "record") { $it | get name } else { $it }
+      | into string
+      | ansi strip
+      | str trim
+    }
+  | where { |p| $p | is-not-empty }
+}
+
 #rm trough pipe
 #
 #Example
 #ls *.txt | first 5 | rm-pipe
 export def rm-pipe [] {
-  let files = $in 
-  
-  if ($files | is-empty) {return "no files provided!"}
+  let files = _files-extract-pipe-paths $in
 
-  let files = if ($files | typeof) == "record" {
-    $files | transpose | transpose -r
-  } else {
-    $files
-  } | get name | ansi strip
+  if ($files | is-empty) { return "no files provided!" }
 
-  let number = ($files | length) - 1
-
-  for i in 0..$number {
-    progress_bar ($i + 1) ($number + 1)     
-    rm -rf ($files | get $i) | ignore
-  }
+  $files | progress-bar run --label "Removing" --unit "items" --item-fn { |f| $f | path basename } { |f|
+    rm -rf $f | ignore
+  } | ignore
 }
 
 #cp trough pipe to same dir
@@ -192,25 +195,18 @@ export def cp-pipe [
   to: string  #target directory
   --force(-f) #force copy
 ] {
-  let files = $in
-  let files = if ($files | typeof) == "record" {
-    $files | transpose | transpose -r
-  } else {
-    $files
-  } | get name | ansi strip
+  let files = _files-extract-pipe-paths $in
 
-  let number = ($files | length) - 1
+  if ($files | is-empty) { return }
 
-  for i in 0..$number {    
-    progress_bar ($i + 1) ($number + 1)
-
+  let dst = $to | path expand
+  $files | progress-bar run --label "Copying" --unit "items" --item-fn { |f| $f | path basename } { |f|
     if $force {
-      cp -fr ($files | get $i) ($to | path expand)
-      continue
+      cp -fr $f $dst
+    } else {
+      cp -ur $f $dst
     }
-
-    cp -ur ($files | get $i) ($to | path expand)
-  } 
+  } | ignore
 }
 
 #mv trough pipe to same dir
@@ -221,25 +217,18 @@ export def mv-pipe [
   to: string  #target directory
   --force(-f) #force rewrite of file
 ] {
-  let files = $in 
-  let files = if ($files | typeof) == "record" {
-    $files | transpose | transpose -r
-  } else {
-    $files
-  } | get name | ansi strip
+  let files = _files-extract-pipe-paths $in
 
-  let number = ($files | length) - 1
+  if ($files | is-empty) { return }
 
-  for i in 0..$number {
-    progress_bar ($i + 1) ($number + 1)
-
+  let dst = $to | path expand
+  $files | progress-bar run --label "Moving" --unit "items" --item-fn { |f| $f | path basename } { |f|
     if $force {
-      mv -f ($files | get $i) ($to | path expand)
-      continue
-    } 
-    
-    mv -u ($files | get $i) ($to | path expand)    
-  }
+      mv -f $f $dst
+    } else {
+      mv -u $f $dst
+    }
+  } | ignore
 }
 
 #ls by date (newer last)
@@ -717,23 +706,20 @@ export def rename-file [
   files_pattern:string #pattern for listing target files or dirs
   --regex(-r) #use regular expression for patter substitution
 ] {
-  let files = ls ($files_pattern | into glob)
-  let total = $files | length
+  let files = try { ls ($files_pattern | into glob) } catch { [] }
+  if ($files | is-empty) { return }
 
   $files
   | get name
-  | enumerate 
-  | each {|file|      
+  | progress-bar run --label "Renaming" --unit "files" --item-fn { |f| $f | path basename } { |name|
       let new_name = if $regex {
-          $file.item | str replace -r $old_pattern $new_pattern
-        } else {
-          $file.item | str replace $old_pattern $new_pattern
-        }
-        
-      mv $file.item $new_name
-
-      progress_bar ($file.index + 1) $total
-  }
+        $name | str replace -r $old_pattern $new_pattern
+      } else {
+        $name | str replace $old_pattern $new_pattern
+      }
+      if $new_name != $name { mv $name $new_name }
+    }
+  | ignore
 }
 
 # Renames subtitles files according to tv shows names found in a directory

@@ -1331,11 +1331,14 @@ export def "ai trans-sub" [
   let file_content = cat $file | decode utf-8 | lines
   let new_file = $"($file_info | get stem)_translated.($file_info | get extension)"
   let lines = $file_content | length
+  if $lines == 0 { return }
 
   print (echo-g $"translating ($file)...")
+  let t0 = date now
 
   if not ($new_file | path expand | path exists) {
     touch $new_file
+    progress-bar 0 $lines --label $"Translating ($file_info.stem)" --start $t0 --unit "lines" --status "active"
 
     $file_content
     | enumerate
@@ -1367,7 +1370,7 @@ export def "ai trans-sub" [
           $line.item | save --append $new_file
           "\n" | save --append $new_file
         }
-        progress_bar $line.index $lines
+        progress-bar ($line.index + 1) $lines --label $"Translating ($file_info.stem)" --start $t0 --unit "lines"
         # print -n (echo-g $"\r($line.index / $lines * 100 | math round -p 3)%")
       }
 
@@ -1375,6 +1378,11 @@ export def "ai trans-sub" [
   } 
 
   let start = cat $new_file | decode utf-8 | lines | length
+  if $start >= $lines {
+    progress-bar $lines $lines --label $"Resuming ($file_info.stem)" --start $t0 --unit "lines" --status "ok"
+    return
+  }
+  progress-bar $start $lines --label $"Resuming ($file_info.stem)" --start $t0 --unit "lines" --status "active"
 
   $file_content
   | last ($lines - $start)
@@ -1408,7 +1416,7 @@ export def "ai trans-sub" [
         "\n" | save --append $new_file
       }
       # print -n (echo-g $"\r(($line.index + $start) / $lines * 100 | math round -p 3)%")
-      progress_bar $line.index $lines
+      progress-bar ($line.index + $start + 1) $lines --label $"Resuming ($file_info.stem)" --start $t0 --unit "lines"
     }
 
   if $notify {"translation finished!" | tasker send-notification}

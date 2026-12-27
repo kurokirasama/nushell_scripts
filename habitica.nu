@@ -796,11 +796,16 @@ export def "h mark-dailys-done" [--verbose(-v)] {
   }
   
   let total = $dailys_to_complete | length
+  let t0 = date now
   mut index = 0
   mut completed_count = 0
   mut failed_tasks = []
   
   try { rich rule "Completing Habitica Dailies" --style "bold cyan" } catch { }
+
+  if not $verbose {
+    progress-bar 0 $total --label "Completing dailies" --item ($dailys_to_complete | first | get text) --start $t0 --unit "dailies" --status "active"
+  }
 
   for $daily in $dailys_to_complete {
     let res = h complete-daily $daily._id --allow-errors
@@ -819,10 +824,15 @@ export def "h mark-dailys-done" [--verbose(-v)] {
     }
 
     if not $verbose {
-      progress_bar ($index + 1) $total
+      progress-bar ($index + 1) $total --label "Completing dailies" --item $daily.text --start $t0 --unit "dailies" --status "active"
     }
     $index = $index + 1
     sleep 2sec
+  }
+
+  if not $verbose {
+    let final_status = if ($failed_tasks | is-empty) { "ok" } else { "fail" }
+    progress-bar $completed_count $total --label "Completing dailies" --start $t0 --unit "dailies" --status $final_status
   }
   
   let final_completed = $completed_count
@@ -1360,11 +1370,13 @@ export def "h skill-max" [
     print (echo-g $"Attempting to cast '($selected_skill.name)' ($times_to_cast) times. Total Mana Cost: ($times_to_cast * $skill_cost) MP.")
 
     let spell_id = $selected_skill.spellId
-    
-    for i in (seq 1 $times_to_cast) {
-        progress_bar $i $times_to_cast
+    let t0 = date now
+    let cast_label = $"Casting ($selected_skill.name)"
+    progress-bar 0 $times_to_cast --label $cast_label --start $t0 --unit "casts" --status "active"
 
+    for i in (seq 1 $times_to_cast) {
         _h-request "POST" $"/api/v3/user/class/cast/($spell_id)" --allow-errors | ignore
+        progress-bar $i $times_to_cast --label $cast_label --start $t0 --unit "casts"
         sleep 2sec
     }
 
