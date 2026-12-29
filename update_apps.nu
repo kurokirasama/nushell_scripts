@@ -4030,6 +4030,138 @@ export def detect-matlab-root [--matlab-timeout: int = 15, --verbose] {
   ""
 }
 
+# Normalizes MATLAB MCP args/command arrays to enforce lazy startup and disable telemetry
+export def normalize-matlab-mcp-args [
+	args: list<string>
+	matlab_root: string = ""
+]: nothing -> list<string> {
+	mut out = []
+	mut skip_next = false
+	mut replace_root_next = false
+	mut saw_startup = false
+	mut saw_telemetry = false
+
+	for token in $args {
+		if $skip_next {
+			$skip_next = false
+			if not ($token | str starts-with "-") {
+				continue
+			}
+		}
+		if $replace_root_next {
+			$out = ($out | append $matlab_root)
+			$replace_root_next = false
+			continue
+		}
+		if ($token | str starts-with "--matlab-root=") and ($matlab_root | is-not-empty) {
+			$out = ($out | append $"--matlab-root=($matlab_root)")
+			continue
+		}
+		if ($token == "--matlab-root") and ($matlab_root | is-not-empty) {
+			$out = ($out | append $token)
+			$replace_root_next = true
+			continue
+		}
+		if ($token | str starts-with "--initialize-matlab-on-startup=") {
+			if not $saw_startup {
+				$out = ($out | append "--initialize-matlab-on-startup=false")
+				$saw_startup = true
+			}
+			continue
+		}
+		if $token == "--initialize-matlab-on-startup" {
+			$skip_next = true
+			if not $saw_startup {
+				$out = ($out | append "--initialize-matlab-on-startup=false")
+				$saw_startup = true
+			}
+			continue
+		}
+		if ($token | str starts-with "--disable-telemetry=") {
+			if not $saw_telemetry {
+				$out = ($out | append "--disable-telemetry=true")
+				$saw_telemetry = true
+			}
+			continue
+		}
+		if $token == "--disable-telemetry" {
+			$skip_next = true
+			if not $saw_telemetry {
+				$out = ($out | append "--disable-telemetry=true")
+				$saw_telemetry = true
+			}
+			continue
+		}
+		$out = ($out | append $token)
+	}
+
+	if not $saw_startup {
+		$out = ($out | append "--initialize-matlab-on-startup=false")
+	}
+	if not $saw_telemetry {
+		$out = ($out | append "--disable-telemetry=true")
+	}
+	$out
+}
+
+# Normalizes existing matlab MCP entries in live agent configs without injecting where absent
+export def patch-matlab-mcp-live-configs [
+	home_dir: string = ""
+	matlab_root: string = ""
+]: nothing -> list<record> {
+	let base = if ($home_dir | is-not-empty) {
+		$home_dir | path expand
+	} else {
+		"~" | path expand
+	}
+	let targets = [
+		{ path: ($base | path join ".gemini" "settings.json"),                   style: "mcpServers" }
+		{ path: ($base | path join ".gemini" "antigravity-cli" "settings.json"), style: "mcpServers" }
+		{ path: ($base | path join ".gemini" "config" "mcp_config.json"),        style: "mcpServers" }
+		{ path: ($base | path join ".gemini" "antigravity" "mcp_config.json"),   style: "mcpServers" }
+		{ path: ($base | path join ".config" "opencode" "opencode.json"),        style: "mcp" }
+		{ path: ($base | path join ".claude.json"),                              style: "mcpServers" }
+	]
+	$targets | each { |t|
+		if not ($t.path | path exists) {
+			null
+		} else {
+			try {
+				let data = (open $t.path)
+				if $t.style == "mcpServers" {
+					if ($data | get -o mcpServers.matlab.args | is-not-empty) {
+						let old_args = ($data | get mcpServers.matlab.args)
+						let new_args = (normalize-matlab-mcp-args $old_args $matlab_root)
+						if $new_args != $old_args {
+							$data | update mcpServers.matlab.args $new_args | collect | save --force $t.path
+							{ path: $t.path, status: "updated" }
+						} else {
+							{ path: $t.path, status: "unchanged" }
+						}
+					} else {
+						null
+					}
+				} else {
+					if ($data | get -o mcp.matlab.command | is-not-empty) {
+						let old_cmd = ($data | get mcp.matlab.command)
+						let new_cmd = (normalize-matlab-mcp-args $old_cmd $matlab_root)
+						if $new_cmd != $old_cmd {
+							$data | update mcp.matlab.command $new_cmd | collect | save --force $t.path
+							{ path: $t.path, status: "updated" }
+						} else {
+							{ path: $t.path, status: "unchanged" }
+						}
+					} else {
+						null
+					}
+				}
+			} catch { |err|
+				{ path: $t.path, status: $"error: ($err.msg)" }
+			}
+		}
+	} | compact
+}
+
 #update/install matlab-agentic-toolkit (new method: simulink-agentic-toolkit.mltbx)
 export def "apps-update matlab-agentic-toolkit" [
 	--matlab-timeout: int = 15,
@@ -4054,6 +4186,7 @@ export def "apps-update matlab-agentic-toolkit" [
 	let agent_files = [
 		{file: "settings_gemini.json",      style: "mcpServers"}
 		{file: "settings_antigravity.json", style: "mcpServers"}
+		{file: "settings_claude.json",      style: "mcpServers"}
 		{file: "settings_opencode.json",    style: "mcp"}
 	]
 
@@ -4213,23 +4346,10 @@ export def "apps-update matlab-agentic-toolkit" [
 		if $row.style == "mcpServers" {
 			# Format: { mcpServers: { matlab: { command: "...", args: ["--matlab-root", "<root>", ...] } } }
 			if ($data | get -o mcpServers.matlab | is-not-empty) {
-				# Update --matlab-root value in args list
 				let old_args = ($data | get mcpServers.matlab.args)
-				let root_idx = ($old_args | enumerate | where item == "--matlab-root" | get 0?.index? | default (-1))
-				let updated_args = if $root_idx >= 0 {
-					$old_args | enumerate | each {|it|
-						if $it.index == ($root_idx + 1) { $active_root } else { $it.item }
-					}
-				} else { $old_args }
-				# Ensure --disable-telemetry=true is present (must reapply after each update)
-				let final_args = if ("--disable-telemetry=true" in $updated_args) {
-					$updated_args
-				} else {
-					$updated_args | append "--disable-telemetry=true"
-				}
-				$data | update mcpServers.matlab.args $final_args | save --force $file_path
-				let telemetry_note = if ("--disable-telemetry=true" in $updated_args) { "" } else { " + telemetry disabled" }
-				$mcp_summary = ($mcp_summary | append {file: $row.file, status: ("✓ Updated" + $telemetry_note)})
+				let final_args = (normalize-matlab-mcp-args $old_args $active_root)
+				$data | update mcpServers.matlab.args $final_args | collect | save --force $file_path
+				$mcp_summary = ($mcp_summary | append {file: $row.file, status: "✓ Updated (startup=false, telemetry disabled)"})
 			} else {
 				# Add fresh entry
 				let new_entry = {
@@ -4249,23 +4369,10 @@ export def "apps-update matlab-agentic-toolkit" [
 		} else {
 			# opencode format: { mcp: { matlab: { type: "local", command: ["<bin>", "--matlab-root", "<root>", ...], enabled: true } } }
 			if ($data | get -o mcp.matlab | is-not-empty) {
-				# Update --matlab-root value in command array
 				let old_cmd = ($data | get mcp.matlab.command)
-				let root_idx = ($old_cmd | enumerate | where item == "--matlab-root" | get 0?.index? | default (-1))
-				let updated_cmd = if $root_idx >= 0 {
-					$old_cmd | enumerate | each {|it|
-						if $it.index == ($root_idx + 1) { $active_root } else { $it.item }
-					}
-				} else { $old_cmd }
-				# Ensure --disable-telemetry=true is present (must reapply after each update)
-				let final_cmd = if ("--disable-telemetry=true" in $updated_cmd) {
-					$updated_cmd
-				} else {
-					$updated_cmd | append "--disable-telemetry=true"
-				}
-				$data | update mcp.matlab.command $final_cmd | save --force $file_path
-				let telemetry_note = if ("--disable-telemetry=true" in $updated_cmd) { "" } else { " + telemetry disabled" }
-				$mcp_summary = ($mcp_summary | append {file: $row.file, status: ("✓ Updated" + $telemetry_note)})
+				let final_cmd = (normalize-matlab-mcp-args $old_cmd $active_root)
+				$data | update mcp.matlab.command $final_cmd | collect | save --force $file_path
+				$mcp_summary = ($mcp_summary | append {file: $row.file, status: "✓ Updated (startup=false, telemetry disabled)"})
 			} else {
 				# Add fresh entry
 				let new_entry = {
@@ -4287,19 +4394,13 @@ export def "apps-update matlab-agentic-toolkit" [
 		}
 	}
 
-	# --- FR4.1: Patch global ~/.gemini/settings.json written by setupAgenticToolkit ---
-	# setupAgenticToolkit overwrites this file and strips --disable-telemetry=true.
-	let global_gemini = ("~/.gemini/settings.json" | path expand)
-	if ($global_gemini | path exists) {
-		let gdata = open $global_gemini
-		if ($gdata | get -o mcpServers.matlab | is-not-empty) {
-			let gargs = ($gdata | get mcpServers.matlab.args)
-			if ("--disable-telemetry=true" not-in $gargs) {
-				$gdata | update mcpServers.matlab.args ($gargs | append "--disable-telemetry=true") | save --force $global_gemini
-				print (echo-g "   → ~/.gemini/settings.json: telemetry disabled")
-			} else {
-				print (echo-g "   → ~/.gemini/settings.json: telemetry already disabled")
-			}
+	# --- FR4.1: Normalize existing live agent configs written/touched by setupAgenticToolkit ---
+	let live_patched = (patch-matlab-mcp-live-configs "" $active_root)
+	for r in $live_patched {
+		if $r.status == "updated" {
+			print (echo-g $"   → ($r.path): normalized matlab MCP flags \(startup=false, telemetry disabled\)")
+		} else if $r.status == "unchanged" {
+			print (echo-g $"   → ($r.path): matlab MCP flags already normalized")
 		}
 	}
 
@@ -4322,7 +4423,6 @@ export def "apps-update matlab-agentic-toolkit" [
 export def "matlab configure-skills" [] {
 	let mcp_binary     = ("~/.matlab/agentic-toolkits/bin/matlab-mcp-server" | path expand)
 	let mcp_toolbox    = ("~/.matlab/agentic-toolkits/toolbox/MATLABMCPServerToolbox.mltbx" | path expand)
-	let global_gemini  = ("~/.gemini/settings.json" | path expand)
 
 	# Verify setupAgenticToolkit is available (toolkit must be installed first)
 	let config_json = ("~/.matlab/agentic-toolkits/config.json" | path expand)
@@ -4355,15 +4455,11 @@ export def "matlab configure-skills" [] {
 		run-external "matlab" "-nosplash" "-nodisplay" "-r" $configure_cmd
 	}
 
-	# Re-apply --disable-telemetry to global Gemini settings (setupAgenticToolkit may reset it)
-	if ($global_gemini | path exists) {
-		let gdata = open $global_gemini
-		if ($gdata | get -o mcpServers.matlab | is-not-empty) {
-			let gargs = ($gdata | get mcpServers.matlab.args)
-			if ("--disable-telemetry=true" not-in $gargs) {
-				$gdata | update mcpServers.matlab.args ($gargs | append "--disable-telemetry=true") | save --force $global_gemini
-				print (echo-g "\n   → ~/.gemini/settings.json: --disable-telemetry=true re-applied")
-			}
+	# Re-apply lazy startup & telemetry flags across live agent configs (setupAgenticToolkit may reset them)
+	let live_patched = (patch-matlab-mcp-live-configs)
+	for r in $live_patched {
+		if $r.status == "updated" {
+			print (echo-g $"\n   → ($r.path): normalized matlab MCP flags \(startup=false, telemetry disabled\)")
 		}
 	}
 

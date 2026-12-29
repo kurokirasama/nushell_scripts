@@ -351,6 +351,69 @@ export def get-files [
     }
 }
 
+const _agentic_file_names = ["agents.md" "claude.md" "gemini.md"]
+const _agentic_dir_names = [".agents" ".claude" ".gemini" ".antigravitycli" ".opencode" ".codex"]
+
+# Return true when a path is an agentic file/folder or lives inside an agentic folder.
+export def is-agentic-path [
+  path: string # Path to classify
+]: nothing -> bool {
+  let parts = ($path | path split | each {|p| $p | str lowercase })
+  $parts | any {|p| ($p in $_agentic_file_names) or ($p in $_agentic_dir_names) }
+}
+
+# Copy a source tree recursively while skipping agentic files and folders.
+export def copy-non-agentic-tree [
+  source_dir: string # Source directory
+  destination: string # Destination directory
+] {
+  let src = ($source_dir | path expand)
+  let dst = ($destination | path expand)
+  if not ($src | path exists) or (($src | path type) != "dir") {
+    return-error $"Source directory not found: ($src)"
+  }
+  if not ($dst | path exists) or (($dst | path type) != "dir") {
+    return-error $"Destination directory not found: ($dst)"
+  }
+  let entries = (glob ($src | path join "**/*"))
+  for entry in $entries {
+    if (is-agentic-path $entry) { continue }
+    let rel = ($entry | path relative-to $src)
+    let target = ($dst | path join $rel)
+    let kind = (try { $entry | path type } catch { null })
+    if $kind == "dir" {
+      if not ($target | path exists) { mkdir $target }
+    } else if $kind == "file" {
+      let parent = ($target | path dirname)
+      if not ($parent | path exists) { mkdir $parent }
+      cp -up $entry $target
+    } else if $kind == "symlink" {
+      let parent = ($target | path dirname)
+      if not ($parent | path exists) { mkdir $parent }
+      cp -p $entry $target
+    }
+  }
+}
+
+# List full paths of non-agentic regular files that resolve inside source_dir.
+export def list-deletable-download-files [
+  source_dir: string # Source directory
+]: nothing -> list<string> {
+  let root = ($source_dir | path expand)
+  if not ($root | path exists) or (($root | path type) != "dir") { return [] }
+  get-files -f -F $root
+  | where {|row|
+      let p = ($row.name | path expand)
+      let inside = (try {
+        ($p | path relative-to $root) | ignore
+        true
+      } catch { false })
+      $inside and (not (is-agentic-path $p))
+    }
+  | get name
+  | sort
+}
+
 #find file in dir recursively
 export def find-file [search,--directory(-d):string] {
   if ($directory | is-empty) {

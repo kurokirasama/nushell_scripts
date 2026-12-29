@@ -645,6 +645,17 @@ def _adapt-greeter-user [greeter_src: string, active_user: string] {
     $content | str replace -r '(?m)(\[user\]\r?\n\s*default\s*=\s*")[^"]+(")' ('${1}' + $active_user + '${2}')
 }
 
+# Return noctalia-greeter.conf content with u:<old>: ACL entries adapted to $target_user
+def _adapt-greeter-tmpfiles-user [conf_path: string, target_user: string]: nothing -> string {
+    let raw = (open --raw $conf_path)
+    let safe_user = if ($target_user | is-not-empty) and ($target_user =~ '^[a-z_][a-z0-9_-]*$') and ($target_user not-in ["root" "greeter" "guest"]) {
+        $target_user
+    } else {
+        "kira"
+    }
+    $raw | str replace --regex --all 'u:[a-z_][a-z0-9_-]*:' $"u:($safe_user):"
+}
+
 # Run curated app backup suite with fault isolation
 def _run-app-backup-suite [target_os: string] {
     let steps = [
@@ -722,6 +733,7 @@ export def perform-hyprland-backup [
     --linux-backup-dir: string = ""
     --omarchy-share-dir: string = ""
     --greeter-dir: string = ""
+    --tmpfiles-dir: string = ""
     --home-dir: string = ""
     --skip-system
     --dry-run
@@ -734,6 +746,7 @@ export def perform-hyprland-backup [
         or ($linux_backup_dir | is-not-empty)
         or ($omarchy_share_dir | is-not-empty)
         or ($greeter_dir | is-not-empty)
+        or ($tmpfiles_dir | is-not-empty)
         or ($home_dir | is-not-empty)
     )
     let eff_home = if ($home_dir | is-not-empty) { $home_dir | path expand } else { $env.HOME }
@@ -759,7 +772,7 @@ export def perform-hyprland-backup [
             print "  Directories: hypr, omarchy, fontconfig, wallust, eww, wlogout, waybar, swaync, rofi, walker, mako, gtk-3.0, gtk-4.0, qt6ct, qt5ct, environment.d, ghostty, xkb, voxtype, zathura, zed, mise, systemd/user"
             print "  Omarchy share overlay: omarchy-share-overlay.7z (excluding .git, themes, *.bak)"
             print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
-            print "  Standalone files: .gtkrc-2.0, mimeapps.list, xdg-terminals.list, screensaver.txt, sync-bar-theming.sh, hypridle.conf, voxtype_config.toml, auto-power-profile, greeter.toml, sync.toml"
+            print "  Standalone files: .gtkrc-2.0, mimeapps.list, xdg-terminals.list, screensaver.txt, sync-bar-theming.sh, hypridle.conf, voxtype_config.toml, auto-power-profile, greeter.toml, sync.toml, noctalia-greeter.conf"
             if (($src_dir | path join "hyprmoncfg") | path exists) {
                 let hostname = (sys host | get hostname)
                 print $"  Machine-specific: hyprmoncfg/($hostname).7z - display profiles stored host-keyed"
@@ -983,6 +996,19 @@ export def perform-hyprland-backup [
                     try { cp -f $sync_cand ($dst_dir | path join "sync.toml") } catch {}
                 }
             }
+            let t_dir = if ($tmpfiles_dir | is-not-empty) {
+                $tmpfiles_dir | path expand
+            } else if (not $sandboxed) and (not $skip_system) {
+                "/etc/tmpfiles.d"
+            } else {
+                ""
+            }
+            if ($t_dir | is-not-empty) {
+                let tf_cand = ($t_dir | path join "noctalia-greeter.conf")
+                if ($tf_cand | path exists) {
+                    try { cp -f $tf_cand ($dst_dir | path join "noctalia-greeter.conf") } catch {}
+                }
+            }
         } else {
             let ubu_dirs = [
                 { dir: "gtk-3.0", arch: "gtk-3.0" },
@@ -1079,6 +1105,7 @@ export def perform-hyprland-restore [
     --linux-backup-dir: string = ""
     --omarchy-share-dir: string = ""
     --greeter-dir: string = ""
+    --tmpfiles-dir: string = ""
     --home-dir: string = ""
     --skip-system
     --dry-run
@@ -1091,6 +1118,7 @@ export def perform-hyprland-restore [
         or ($linux_backup_dir | is-not-empty)
         or ($omarchy_share_dir | is-not-empty)
         or ($greeter_dir | is-not-empty)
+        or ($tmpfiles_dir | is-not-empty)
         or ($home_dir | is-not-empty)
     )
     let eff_home = if ($home_dir | is-not-empty) { $home_dir | path expand } else { $env.HOME }
@@ -1120,7 +1148,7 @@ export def perform-hyprland-restore [
         if $cachyos {
             print "  Omarchy share overlay: omarchy-share-overlay.7z -> ~/.local/share/omarchy (excluded from ~/.config)"
             print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
-            print "  Greeter: /var/lib/noctalia-greeter/{greeter,sync}.toml (or /etc/greetd fallback)"
+            print "  Greeter: /var/lib/noctalia-greeter/{greeter,sync}.toml, /etc/tmpfiles.d/noctalia-greeter.conf (or /etc/greetd fallback)"
             let hmc_hostname = (sys host | get hostname)
             let hmc_arch = ($src_dir | path join "hyprmoncfg" $"($hmc_hostname).7z")
             let hmc_state = if ($hmc_arch | path exists) { "present" } else { "absent" }
@@ -1337,6 +1365,14 @@ export def perform-hyprland-restore [
     } else {
         ($env.USER? | default (try { ^whoami | str trim } catch { "" }))
     }
+    if ($tmpfiles_dir | is-not-empty) {
+        let tf_src = ($src_dir | path join "noctalia-greeter.conf")
+        if ($tf_src | path exists) {
+            let t_dst = ($tmpfiles_dir | path expand)
+            mkdir $t_dst
+            try { _adapt-greeter-tmpfiles-user $tf_src $active_user | save -f ($t_dst | path join "noctalia-greeter.conf") } catch {}
+        }
+    }
     if ($greeter_dir | is-not-empty) {
         let g_dst = ($greeter_dir | path expand)
         mkdir $g_dst
@@ -1366,7 +1402,7 @@ export def perform-hyprland-restore [
                 let tmp_g = (mktemp -t noctalia_greeter_XXXXXX)
                 try {
                     _adapt-greeter-user $greeter $active_user | save -f $tmp_g
-                    sudo install -m 644 $tmp_g /var/lib/noctalia-greeter/greeter.toml
+                    sudo install -o greeter -g greeter -m 644 $tmp_g /var/lib/noctalia-greeter/greeter.toml
                 } catch {
                     print (echo-y "Notice: /var/lib/noctalia-greeter/greeter.toml could not be restored automatically without sudo.")
                 } finally {
@@ -1374,8 +1410,22 @@ export def perform-hyprland-restore [
                 }
             }
             if ($sync_toml | path exists) {
-                try { sudo cp -f $sync_toml /var/lib/noctalia-greeter/sync.toml } catch {
+                try { sudo install -o greeter -g greeter -m 664 $sync_toml /var/lib/noctalia-greeter/sync.toml } catch {
                     print (echo-y "Notice: /var/lib/noctalia-greeter/sync.toml could not be restored automatically without sudo.")
+                }
+            }
+            let tf_src = ($src_dir | path join "noctalia-greeter.conf")
+            if ($tf_src | path exists) {
+                let tmp_tf = (mktemp -t noctalia_tmpfiles_XXXXXX)
+                try {
+                    _adapt-greeter-tmpfiles-user $tf_src $active_user | save -f $tmp_tf
+                    sudo mkdir -p /etc/tmpfiles.d
+                    sudo install -m 644 $tmp_tf /etc/tmpfiles.d/noctalia-greeter.conf
+                    do { ^sudo systemd-tmpfiles --create /etc/tmpfiles.d/noctalia-greeter.conf } | complete | ignore
+                } catch {
+                    print (echo-y "Notice: /etc/tmpfiles.d/noctalia-greeter.conf could not be restored automatically without sudo.")
+                } finally {
+                    if ($tmp_tf | path exists) { rm -f $tmp_tf }
                 }
             }
             try {

@@ -196,12 +196,7 @@ export def --env "gmn cron" [
 			}
 		}
 
-		gmn-cron-email $skill $output $tool
-
-		# Clean up output: extract only the JSON part
-		let discord_channel = cron-discord-channel $skill
-		let cleaned_stdout = _clean-output $output.stdout
-		$cleaned_stdout | to-discord -p --process -c $discord_channel
+		dispatch-cron-notifications $skill $output $tool | ignore
 
 		if not $dont_kill {
 			sleep 2sec
@@ -270,12 +265,7 @@ export def --env "opn cron" [
 
   let output = ^$opn_cmd.0 ...($opn_cmd | skip 1) | complete
 
-  # Reuse gmn-cron-email with "opencode" tool name
-  gmn-cron-email $skill $output "opencode"
-
-  # Clean up and post stdout to Discord
-  let cleaned_stdout = _clean-output $output.stdout
-  $cleaned_stdout | to-discord -p --process -c (cron-discord-channel $skill)
+  dispatch-cron-notifications $skill $output "opencode" | ignore
 
   if not $dont_kill {
     sleep 2sec
@@ -297,6 +287,58 @@ def _clean-output [stdout: string] {
 	$model_response | str trim
 }
 
+
+# Dispatch cron email and Discord notifications independently so a failure in one never silences the other or blocks cleanup.
+export def dispatch-cron-notifications [
+	skill: string
+	output: record
+	tool: string = "agy"
+	--email-fn (-e): any = null
+	--discord-fn (-d): any = null
+]: nothing -> record {
+	let email_res = try {
+		if $email_fn != null {
+			do $email_fn $skill $output $tool
+		} else {
+			gmn-cron-email $skill $output $tool
+		}
+		{ ok: true, error: "" }
+	} catch { |err|
+		let msg = $err.msg? | default "unknown email error"
+		print -e $"Warning: cron email delivery failed for ($skill): ($msg)"
+		{ ok: false, error: $msg }
+	}
+
+	let discord_channel = cron-discord-channel $skill
+	let cleaned_stdout = _clean-output ($output | get -o stdout | default "")
+	let discord_payload = if $email_res.ok {
+		$cleaned_stdout
+	} else {
+		let warning = $"⚠️ Cron email delivery failed for ($skill): ($email_res.error)"
+		if ($cleaned_stdout | is-empty) { $warning } else { $"($cleaned_stdout)\n\n($warning)" }
+	}
+
+	let discord_res = try {
+		if $discord_fn != null {
+			do $discord_fn $discord_payload $discord_channel
+		} else {
+			$discord_payload | to-discord -p --process -c $discord_channel
+		}
+		{ ok: true, error: "" }
+	} catch { |err|
+		let msg = $err.msg? | default "unknown discord error"
+		print -e $"Warning: cron Discord delivery failed for ($skill): ($msg)"
+		{ ok: false, error: $msg }
+	}
+
+	{
+		email_ok: $email_res.ok
+		email_error: $email_res.error
+		discord_ok: $discord_res.ok
+		discord_error: $discord_res.error
+		channel: $discord_channel
+	}
+}
 
 #send cron outputs emails
 def gmn-cron-email [

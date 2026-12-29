@@ -1113,7 +1113,7 @@ export def _obs-resolve-vault [
         return ($mock_vault | path expand)
     }
 
-    let root_fallback = try { $env.MY_ENV_VARS.OBSIDIAN_VAULT_ROOT } catch { "~/obsidian/vaults" } | path expand
+    let root_fallback = try { $env.MY_ENV_VARS.OBSIDIAN_VAULT_ROOT } catch { "~/Yandex.Disk/obsidian/vaults" } | path expand
     let has_cli = which obsidian | is-not-empty
 
     if ($vault | is-not-empty) {
