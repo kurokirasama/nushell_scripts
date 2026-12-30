@@ -734,6 +734,7 @@ export def perform-hyprland-backup [
     --omarchy-share-dir: string = ""
     --greeter-dir: string = ""
     --tmpfiles-dir: string = ""
+    --cronie-dropin-dir: string = ""
     --home-dir: string = ""
     --skip-system
     --dry-run
@@ -747,6 +748,7 @@ export def perform-hyprland-backup [
         or ($omarchy_share_dir | is-not-empty)
         or ($greeter_dir | is-not-empty)
         or ($tmpfiles_dir | is-not-empty)
+        or ($cronie_dropin_dir | is-not-empty)
         or ($home_dir | is-not-empty)
     )
     let eff_home = if ($home_dir | is-not-empty) { $home_dir | path expand } else { $env.HOME }
@@ -772,7 +774,7 @@ export def perform-hyprland-backup [
             print "  Directories: hypr, omarchy, fontconfig, wallust, eww, wlogout, waybar, swaync, rofi, walker, mako, gtk-3.0, gtk-4.0, qt6ct, qt5ct, environment.d, ghostty, xkb, voxtype, zathura, zed, mise, systemd/user"
             print "  Omarchy share overlay: omarchy-share-overlay.7z (excluding .git, themes, *.bak)"
             print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
-            print "  Standalone files: .gtkrc-2.0, mimeapps.list, xdg-terminals.list, screensaver.txt, sync-bar-theming.sh, hypridle.conf, voxtype_config.toml, auto-power-profile, greeter.toml, sync.toml, noctalia-greeter.conf"
+            print "  Standalone files: .gtkrc-2.0, mimeapps.list, xdg-terminals.list, screensaver.txt, sync-bar-theming.sh, hypridle.conf, voxtype_config.toml, auto-power-profile, greeter.toml, sync.toml, noctalia-greeter.conf, cronie-allow-v8-jit.conf"
             if (($src_dir | path join "hyprmoncfg") | path exists) {
                 let hostname = (sys host | get hostname)
                 print $"  Machine-specific: hyprmoncfg/($hostname).7z - display profiles stored host-keyed"
@@ -1009,6 +1011,19 @@ export def perform-hyprland-backup [
                     try { cp -f $tf_cand ($dst_dir | path join "noctalia-greeter.conf") } catch {}
                 }
             }
+            let c_dir = if ($cronie_dropin_dir | is-not-empty) {
+                $cronie_dropin_dir | path expand
+            } else if (not $sandboxed) and (not $skip_system) {
+                "/etc/systemd/system/cronie.service.d"
+            } else {
+                ""
+            }
+            if ($c_dir | is-not-empty) {
+                let cronie_cand = ($c_dir | path join "allow-v8-jit.conf")
+                if ($cronie_cand | path exists) {
+                    try { cp -f $cronie_cand ($dst_dir | path join "cronie-allow-v8-jit.conf") } catch {}
+                }
+            }
         } else {
             let ubu_dirs = [
                 { dir: "gtk-3.0", arch: "gtk-3.0" },
@@ -1106,6 +1121,7 @@ export def perform-hyprland-restore [
     --omarchy-share-dir: string = ""
     --greeter-dir: string = ""
     --tmpfiles-dir: string = ""
+    --cronie-dropin-dir: string = ""
     --home-dir: string = ""
     --skip-system
     --dry-run
@@ -1119,6 +1135,7 @@ export def perform-hyprland-restore [
         or ($omarchy_share_dir | is-not-empty)
         or ($greeter_dir | is-not-empty)
         or ($tmpfiles_dir | is-not-empty)
+        or ($cronie_dropin_dir | is-not-empty)
         or ($home_dir | is-not-empty)
     )
     let eff_home = if ($home_dir | is-not-empty) { $home_dir | path expand } else { $env.HOME }
@@ -1148,7 +1165,7 @@ export def perform-hyprland-restore [
         if $cachyos {
             print "  Omarchy share overlay: omarchy-share-overlay.7z -> ~/.local/share/omarchy (excluded from ~/.config)"
             print "  Repo assets: omarchy-agent-usage-agy, omarchy-agent-usage-opencode, omarchy-agents-Panel.qml, omarchy-monitor-Panel.qml"
-            print "  Greeter: /var/lib/noctalia-greeter/{greeter,sync}.toml, /etc/tmpfiles.d/noctalia-greeter.conf (or /etc/greetd fallback)"
+            print "  Greeter: /var/lib/noctalia-greeter/{greeter,sync}.toml, /etc/tmpfiles.d/noctalia-greeter.conf (or /etc/greetd fallback), /etc/systemd/system/cronie.service.d/allow-v8-jit.conf"
             let hmc_hostname = (sys host | get hostname)
             let hmc_arch = ($src_dir | path join "hyprmoncfg" $"($hmc_hostname).7z")
             let hmc_state = if ($hmc_arch | path exists) { "present" } else { "absent" }
@@ -1373,6 +1390,14 @@ export def perform-hyprland-restore [
             try { _adapt-greeter-tmpfiles-user $tf_src $active_user | save -f ($t_dst | path join "noctalia-greeter.conf") } catch {}
         }
     }
+    if ($cronie_dropin_dir | is-not-empty) {
+        let cronie_src = ($src_dir | path join "cronie-allow-v8-jit.conf")
+        if ($cronie_src | path exists) {
+            let c_dst = ($cronie_dropin_dir | path expand)
+            mkdir $c_dst
+            try { cp -f $cronie_src ($c_dst | path join "allow-v8-jit.conf") } catch {}
+        }
+    }
     if ($greeter_dir | is-not-empty) {
         let g_dst = ($greeter_dir | path expand)
         mkdir $g_dst
@@ -1392,6 +1417,20 @@ export def perform-hyprland-restore [
                 sudo chmod +x /usr/local/bin/auto-power-profile
             } catch {
                 print (echo-y "Notice: /usr/local/bin/auto-power-profile could not be restored automatically without sudo.")
+            }
+        }
+
+        let cronie_src = ($src_dir | path join "cronie-allow-v8-jit.conf")
+        if ($cronie_src | path exists) {
+            try {
+                sudo mkdir -p /etc/systemd/system/cronie.service.d
+                sudo install -m 644 $cronie_src /etc/systemd/system/cronie.service.d/allow-v8-jit.conf
+                do { ^sudo systemctl daemon-reload } | complete | ignore
+                if ((do { ^systemctl is-active --quiet cronie.service } | complete).exit_code == 0) {
+                    do { ^sudo systemctl restart cronie.service } | complete | ignore
+                }
+            } catch {
+                print (echo-y "Notice: /etc/systemd/system/cronie.service.d/allow-v8-jit.conf could not be restored automatically without sudo.")
             }
         }
 
