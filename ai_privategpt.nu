@@ -35,7 +35,7 @@ export def private_gpt [
   --database(-D)    #continue a chat mode conversation from database
   --web-search(-w)  #include $web_results web search results in the prompt
   --web-results(-W):int = 5 #number of web results to include
-  --web_engine:string = "google" #how to get web results: 'google' search (+gemini for summary) or ollama (web search)
+  --web_engine:string = "ollama" #how to get web results: ollama (default), google (Gemini native search), or exa
 ] {
   #check if private-gpt is running
   if (psn "python -m private_gpt" | is-empty) {
@@ -143,7 +143,7 @@ export def private_gpt [
       
       let web_content = if $web_search {
           try {
-              web_search $search -n $web_results -mv -e $web_engine
+              web_search $search -n $web_results -m --verbose false -e $web_engine
           } catch {|e|
               print (echo-r $"Web search failed: ($e.msg)")
               "" # Just continue without web content in chat mode
@@ -241,7 +241,7 @@ export def private_gpt [
   
   let web_content = if $web_search {
       try {
-          web_search $search -n $web_results -mv -e $web_engine
+          web_search $search -n $web_results -m --verbose false -e $web_engine
       } catch {|e|
           return (echo-r $"Web search failed: ($e.msg)")
       }

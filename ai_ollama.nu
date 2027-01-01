@@ -16,7 +16,7 @@ export def o_llama [
   --database(-D) = false #continue a chat mode conversation from database
   --web_search(-w) = false  #include $web_results web search results in the prompt
   --web_results(-n):int = 5 #number of web results to include
-  --web_engine:string = "google" #how to get web results: 'google' search (+gemini for summary) or ollama (web search)
+  --web_engine:string = "ollama" #how to get web results: ollama (default), google (Gemini native search), or exa
   --verbose(-v) = false #show the attempts to call the gemini api
   --document:string     #uses provided document to retrieve the answer
   --embed(-e) = false   #make embedding instead of generate or chat
@@ -158,7 +158,7 @@ export def o_llama [
       
       let web_content = if $web_search {
           try {
-              web_search $search -n $web_results -m -v -e $web_engine
+              web_search $search -n $web_results -m --verbose (if $verbose { true } else { false }) -e $web_engine
           } catch {|e|
               print (echo-r $"Web search failed: ($e.msg)")
               "" # Just continue without web content in chat mode

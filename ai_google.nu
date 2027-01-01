@@ -1,22 +1,23 @@
-export const last_gemini_model = "gemini-4-hydrogen"
+export const last_gemini_model = "gemini-helium"
 export const last_gemini_paid_model = "gemini-4-neon"
-export const gemini_pro_vision = "gemini-4-hydrogen"
+export const last_gemini_utility_model = "gemini-3.5-flash-lite"
+export const gemini_quality_free_model = "gemini-helium"
+export const gemini_quality_paid_model = "gemini-4-neon"
+export const gemini_pro_vision = "gemini-helium"
 export const gemini_models = [
-  "gemini-4-hydrogen"
+  "gemini-4-carbon"
+  "gemini-4-neon"
+  "gemini-helium"
   "gemini-3.8-flash"
   "gemini-3.6-flash"
   "gemini-3.5-flash-lite"
-  "gemini-4-neon"
-  "gemini-4-carbon"
-  "gemini-4-argon"
   "gemini-3.1-pro-preview"
   "gemini-pro-vision"
 ]
 
 export const gemini_paid_only_models = [
-  "gemini-4-neon"
   "gemini-4-carbon"
-  "gemini-4-argon"
+  "gemini-4-neon"
   "gemini-3.1-pro-preview"
 ]
 
@@ -32,6 +33,16 @@ export const thinking_levels = [
 export-env { $env.MY_ENV_VARS = ($env.MY_ENV_VARS? | default {} | upsert gemini_model_to_use $last_gemini_model) }
 
 def format-iso-utc [] { date now | format date "%Y-%m-%dT%H:%M:%SZ" }
+
+# Return the best quality model for heavy commands.
+export def gemini-quality-model [--paid(-p)]: nothing -> string {
+  if $paid { $gemini_quality_paid_model } else { $gemini_quality_free_model }
+}
+
+# Return the thinking level for heavy commands (deep analysis uses xhigh on paid).
+export def gemini-quality-thinking [--paid(-p), --deep(-d)]: nothing -> string {
+  if $paid and $deep { "xhigh" } else { "high" }
+}
 
 # Return fallback models in retry order, excluding paid-only models on the free tier.
 # With --paid, the paid flagships come first, followed by the active free-tier models.
@@ -78,17 +89,17 @@ export def gemini-assert-tier-allowed [
 }
 
 # Normalize the thinking level for the target model family.
-# Gemini 4 models accept low|medium|high|xhigh, so 'minimal' maps to 'low'.
-# Only gemini-4-hydrogen/neon support 'xhigh'; other models clamp it to 'high'.
+# Carbon/Neon accept low|medium|high (Neon also xhigh); Helium accepts minimal..xhigh;
+# Flash-Lite accepts minimal..high.
 export def gemini-normalize-thinking-level [
   model: string
   level: string
 ]: nothing -> string {
   let lvl = ($level | str trim | str lowercase)
   let canonical = (gemini-resolve-model $model)
-  if ($lvl == "minimal") and ($canonical =~ "gemini-4") {
+  if ($lvl == "minimal") and ($canonical in ["gemini-4-carbon" "gemini-4-neon"]) {
     "low"
-  } else if ($lvl == "xhigh") and ($canonical not-in ["gemini-4-hydrogen" "gemini-4-neon"]) {
+  } else if ($lvl == "xhigh") and ($canonical not-in ["gemini-helium" "gemini-4-neon"]) {
     "high"
   } else {
     $lvl
@@ -180,11 +191,10 @@ export def gemini-resolve-model [model: string]: nothing -> string {
   let input = ($model | str trim | str lowercase)
   match $input {
     "gemini-pro-vision" => $gemini_pro_vision
-    "gemini-4" => "gemini-4-hydrogen"
-    "gemini-4-hydrogen" => "gemini-4-hydrogen"
+    "gemini-4" | "gemini-4-hydrogen" | "gemini-helium" => "gemini-helium"
     "gemini-4-neon" => "gemini-4-neon"
     "gemini-4-carbon" => "gemini-4-carbon"
-    "gemini-4-argon" => "gemini-4-argon"
+    "gemini-4-argon" => "gemini-4-carbon"
     "gemini-3.8" => "gemini-3.8-flash"
     "gemini-3.7" | "gemini-3.7-flash" => "gemini-3.8-flash"
     "gemini-3.6" => "gemini-3.6-flash"
@@ -196,11 +206,18 @@ export def gemini-resolve-model [model: string]: nothing -> string {
   }
 }
 
+# Return true when a model accepts thinking_level generation config.
+export def gemini-supports-thinking [model: string]: nothing -> bool {
+  let canonical = (gemini-resolve-model $model)
+  ($canonical =~ "gemini-3") or ($canonical =~ "gemini-4") or ($canonical =~ "gemini-helium")
+}
+
 # Return the API output-token ceiling for a Gemini model or alias.
 export def gemini-max-output-tokens [model: string]: nothing -> int {
   let canonical = (gemini-resolve-model $model)
   match $canonical {
     $m if ($m =~ "gemini-4") => 65536
+    $m if ($m =~ "gemini-helium") => 65536
     $m if ($m =~ "gemini-3.8") => 65536
     $m if ($m =~ "gemini-3.6") => 65536
     $m if ($m =~ "gemini-3.5") => 65536
@@ -213,23 +230,21 @@ export def gemini-max-output-tokens [model: string]: nothing -> int {
 
 #single call to google ai LLM api wrapper and chat mode
 #
-#Available models at https://ai.google.dev/models (2026-11-24):
+#Available models at https://ai.google.dev/models (updated 2027-01-01):
 # FREE TIER (default, no --paid):
-# - gemini-4-hydrogen: Gemini 4 free flagship (GA Nov 2026), 1M context, thinking low|medium|high|xhigh (FREE TIER, DEFAULT)
-# - gemini-3.8-flash: Latest Flash GA (Sep 2026), most intelligent Flash for long-horizon SWE & agents (FREE TIER)
-# - gemini-3.6-flash: Complex multi-step workflows, coding, agentic tasks (GA July 2026) (FREE TIER)
-# - gemini-3.5-flash-lite: Cost-efficient model for high-volume tasks (GA July 2026) (FREE TIER)
+# - gemini-helium: Best-in-class intelligence with speed/efficiency, 1M/64K, thinking minimal|low|medium|high|xhigh (FREE/PAID, DEFAULT)
+# - gemini-3.8-flash: Previous-generation Flash (GA Sep 2026)
+# - gemini-3.6-flash: Previous-generation Flash (GA Jul 2026)
+# - gemini-3.5-flash-lite: Fastest cost-efficient model (FREE/PAID, UTILITY TIER)
 # PAID ONLY (requires --paid / -P):
-# - gemini-4-neon: Latest Flagship Frontier (Nov 2026), 1M context, thinking low|medium|high|xhigh (PAID ONLY, DEFAULT WITH -P)
-# - gemini-4-carbon: Frontier reasoning (Nov 2026), 1M context (PAID ONLY)
-# - gemini-4-argon: Frontier deep reasoning/coding (Oct 2026), 1M context (PAID ONLY)
-# - gemini-3.1-pro-preview: High-capability complex reasoning & agentic coding, 1M context (PAID ONLY)
-# - gemini-pro-vision: Placeholder for image input, uses gemini-4-hydrogen
-# - text-embedding-004: Text embedding model
-# - aqa: Retrieval
+# - gemini-4-carbon: Strongest reasoning model, 1M/64K, thinking low|medium|high (PAID ONLY)
+# - gemini-4-neon: Frontier fast analytical flagship, 1M/64K, thinking low|medium|high|xhigh (PAID ONLY, DEFAULT WITH -P)
+# - gemini-3.1-pro-preview: High-capability complex reasoning preview, 1M context (PAID ONLY)
+# - gemini-pro-vision: Placeholder for image input, uses gemini-helium
+# - Legacy aliases: gemini-4/gemini-4-hydrogen -> gemini-helium; gemini-4-argon -> gemini-4-carbon
 #
-# IMPORTANT: For Gemini 3.x and 4 models, use --thinking_level (minimal|low|medium|high|xhigh) instead of --temp/--top_p/--top_k
-# 'minimal' is normalized to 'low' for Gemini 4 models (they accept low|medium|high|xhigh).
+# IMPORTANT: For Gemini 3.x, 4, and Helium models, use --thinking_level (minimal|low|medium|high|xhigh).
+# 'minimal' maps to 'low' only for Carbon/Neon; Helium/Flash-Lite preserve it.
 # Deprecated parameters (temperature, top_p, top_k, thinking_budget) are ignored and will return HTTP 400 in future versions.
 #
 #system messages are available in:
@@ -326,7 +341,7 @@ def extract-interaction-text [response: any] {
 @search-terms gemini
 export def google_ai [
     query?: string                          # the query to Gemini
-    --model(-m):string@$gemini_models = "gemini-4-hydrogen" # the model: gemini-4-hydrogen (free default), gemini-4-neon/carbon/argon (paid), gemini-3.8-flash, etc
+    --model(-m):string@$gemini_models = "gemini-helium" # the model: gemini-helium (free default), gemini-4-neon/carbon (paid), gemini-3.5-flash-lite, etc
     --system(-s):string = "You are a helpful assistant." # system message
     --temp(-t): float = 0.9             # the temperature of the model (deprecated for Gemini 3.x and 4)
     --thinking_level(-e): string@$thinking_levels = "medium" # thinking effort level (minimal, low, medium, high, xhigh)
@@ -341,7 +356,8 @@ export def google_ai [
     --database(-D) = false   #continue a chat mode conversation from database
     --web_search(-w) = false #include $web_results web search results in the prompt
     --web_results(-n):int = 5     #number of web results to include
-    --web_engine:string = "google" #how to get web results: 'google' search (+gemini for summary) or ollama (web search)
+    --web_engine:string = "ollama" #how to get web results: ollama (default), google (Gemini native search), or exa
+    --request_timeout(-T): duration = 45sec #per-request HTTP timeout for Gemini interactions
     --no_retry_models = false #if true, only the primary model is attempted
     --verbose(-v) = false     #show the attempts to call the gemini api
     --document:string         #uses provided document to retrieve the answer
@@ -377,17 +393,17 @@ export def google_ai [
 
   let max_output_tokens = (gemini-max-output-tokens $model)
 
-  if ($temp != 0.9) and ($model =~ "gemini-3" or $model =~ "gemini-4") {
-    print (echo-y "Warning: --temp is deprecated for Gemini 3.x and 4 models and will be ignored. Use --thinking_level instead.")
+  if ($temp != 0.9) and (gemini-supports-thinking $model) {
+    print (echo-y "Warning: --temp is deprecated for Gemini 3.x, 4, and Helium models and will be ignored. Use --thinking_level instead.")
   }
 
-  let thinking_level_val = if ($model =~ "gemini-3" or $model =~ "gemini-4") {
+  let thinking_level_val = if (gemini-supports-thinking $model) {
     (gemini-normalize-thinking-level $model $thinking_level)
   } else {
     ""
   }
 
-  let gen_config = if ($model =~ "gemini-3" or $model =~ "gemini-4") {
+  let gen_config = if (gemini-supports-thinking $model) {
     let base = { max_output_tokens: $max_output_tokens }
     if ($thinking_level_val | is-not-empty) {
       $base | insert thinking_level $thinking_level_val
@@ -507,7 +523,7 @@ export def google_ai [
         generation_config: $gen_config
     }
 
-    let answer_resp = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $chat_request -e
+    let answer_resp = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $chat_request --max-time $request_timeout -e
     let steps = ($answer_resp | get -o steps)
     if ($steps | is-empty) { return-error "No steps in chat response" }
     mut answer = ($steps | where type == "model_output" | first | get content | first | get text)
@@ -525,16 +541,15 @@ export def google_ai [
     while not ($chat_prompt | is-empty) {
       let search_prompt = "From the next question delimited by triple single quotes ('''), please extract one sentence appropriate for a google search. Deliver your response in plain text without any formatting nor commentary on your part, and in the ORIGINAL language of the question. The question:\n'''" + $chat_prompt + "\n'''"
 
-      let search = if $web_search {google_ai $search_prompt -e low | lines | first} else {""}
+      let search = if $web_search {google_ai $search_prompt -m $last_gemini_utility_model -e minimal -P $paid | lines | first} else {""}
       let web_content = if $web_search { 
           try {
-              web_search $search -n $web_results -m -v -e $web_engine 
+              web_search $search -n $web_results -m --verbose (if $verbose { true } else { false }) -e $web_engine
           } catch {|e|
-              print (echo-r $"Web search failed: ($e.msg)")
+              if $verbose { print (echo-r $"Web search failed: ($e.msg)") }
               "" # Just continue without web content in chat mode
           }
       } else {""}
-      let web_content = if $web_search and $web_engine == "google" { google-search-summary-gemini $chat_prompt $web_content -m -M "gemini" } else {$web_content}
 
       $chat_prompt = (
         if $web_search {
@@ -547,7 +562,7 @@ export def google_ai [
       $contents = update_gemini_content $contents $chat_prompt "user"
       $chat_request.input = (do $to_steps $contents)
 
-      let answer_resp = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $chat_request -e
+      let answer_resp = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $chat_request --max-time $request_timeout -e
       let steps = ($answer_resp | get -o steps)
       if ($steps | is-empty) { return-error "No steps in chat response" }
       $answer = ($steps | where type == "model_output" | first | get content | first | get text)
@@ -582,7 +597,7 @@ export def google_ai [
       $contents = update_gemini_content $contents $summary_prompt "user"
       $chat_request.input = (do $to_steps $contents)
 
-      let answer_resp = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $chat_request -e
+      let answer_resp = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $chat_request --max-time $request_timeout -e
       let steps = ($answer_resp | get -o steps)
       if ($steps | is-empty) { return-error "No steps in chat response" }
       $answer = ($steps | where type == "model_output" | first | get content | first | get text)
@@ -618,7 +633,7 @@ export def google_ai [
   #search prompts
   let web_content = if $web_search {
     let search_prompt = "From the next question delimited by triple single quotes ('''), please generate a JSON list of search queries that would be useful to gather all necessary information to answer it completely. Ensure that the queries are not redundant, each query searches for different information, and the list is minimal (a single query is allowed and preferred if sufficient). Deliver your response in a raw JSON array of strings, without markdown formatting or code blocks. If no search is needed, return an empty array []. The question:\n'''" + $prompt + "\n'''"
-    let search_json = try { google_ai $search_prompt -e low } catch { "[]" }
+    let search_json = try { google_ai $search_prompt -m $last_gemini_utility_model -e minimal -P $paid } catch { "[]" }
     
     let queries = try {
       $search_json 
@@ -628,7 +643,7 @@ export def google_ai [
     } catch {
       # Fallback: single query extraction
       let fallback_prompt = "From the next question delimited by triple single quotes ('''), please extract one sentence appropriated for a google search. Deliver your response in plain text without any formatting nor commentary on your part, and in the ORIGINAL language of the question. The question:\n'''" + $prompt + "\n'''"
-      let fallback_search = try { google_ai $fallback_prompt -e low | lines | first } catch { "" }
+      let fallback_search = try { google_ai $fallback_prompt -m $last_gemini_utility_model -e minimal -P $paid | lines | first } catch { "" }
       if ($fallback_search | is-empty) { [] } else { [$fallback_search] }
     }
 
@@ -661,7 +676,7 @@ export def google_ai [
   if $background {
     let bg_request = ($request | merge { background: true, store: true })
     if $verbose { print (echo-g $"Starting background interaction with model ($model)...") }
-    let response = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $bg_request -e
+    let response = http post -t application/json -H ["Api-Revision", "2026-05-20"] $url_request $bg_request --max-time $request_timeout -e
 
     if ($response | get error? | is-not-empty) {
       return-error $response.error.message
@@ -698,11 +713,11 @@ export def google_ai [
 
   let fallbacks = gemini-next-models $model --paid=$paid
   let poster = {|req|
-    http post --content-type application/json --headers ["Api-Revision" "2026-05-20"] $url_request $req --allow-errors
+    http post --content-type application/json --headers ["Api-Revision" "2026-05-20"] $url_request $req --allow-errors --max-time $request_timeout
   }
   let build_config = {|target_model|
     let target_max_tokens = gemini-max-output-tokens $target_model
-    if ($target_model =~ "gemini-3" or $target_model =~ "gemini-4") {
+    if (gemini-supports-thinking $target_model) {
       let base = { max_output_tokens: $target_max_tokens }
       let target_thinking = (gemini-normalize-thinking-level $target_model $thinking_level)
       if ($target_thinking | is-not-empty) {
@@ -1649,7 +1664,7 @@ export def "ai deep-research plan-respond" [
 export def "ai web_search-multi" [
   queries: list<string>                   # The list of search queries to execute
   --web_results(-n): int = 5              # Number of web results per query
-  --web_engine: string = "google"         # Search engine to use ('google' or 'ollama')
+  --web_engine: string = "ollama"         # Search engine to use ('ollama', 'google', or 'exa')
   --verbose(-v): any = false              # Verbose flag to output progress
 ] {
   if ($queries | is-empty) {
@@ -1659,7 +1674,7 @@ export def "ai web_search-multi" [
   let web_content_list = $queries | par-each {|q|
     if $verbose { print (echo-g $"Searching: ($q)") }
     let raw_res = try {
-      web_search $q -n $web_results -m -v -e $web_engine
+      web_search $q -n $web_results -m --verbose (if $verbose { true } else { false }) -e $web_engine
     } catch {|e|
       if $verbose { print (echo-r $"Search failed for '($q)': ($e.msg)") }
       ""
@@ -1668,19 +1683,7 @@ export def "ai web_search-multi" [
     if ($raw_res | is-empty) {
       ""
     } else {
-      # If the engine is google, summarize the results for this query
-      let summarized = if $web_engine == "google" {
-        try {
-          google-search-summary-gemini $q $raw_res -m -M "gemini"
-        } catch {|e|
-          if $verbose { print (echo-y $"Summarization failed for '($q)', using raw results") }
-          $raw_res
-        }
-      } else {
-        $raw_res
-      }
-      
-      $"### Search Query: ($q)\n\n($summarized)\n"
+      $"### Search Query: ($q)\n\n($raw_res)\n"
     }
   }
 

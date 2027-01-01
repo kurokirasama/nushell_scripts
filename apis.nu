@@ -442,96 +442,6 @@ export def gg-trans [
   | get 0.0.0
 }
 
-#google search
-@category apis
-@search-terms google search
-export def google_search [
-  ...query:string
-  --max-results(-n):int = 5 #number of results to use
-  --verbose(-v) = false #show some debug messages
-  --md(-m) = false #md output instead of table
-] {
-  let query = get-input $in $query | str join " "
-
-  if ($query | is-empty) {
-    return-error "empty query!"
-  }
-
-  let apikey = get-api-key "google.search.apikey"
-  let cx = get-api-key "google.search.cx"
-
-  if $verbose {print (echo-g $"asking to google search: ($query)")}
-  let response = {
-      scheme: "https",
-      host: "www.googleapis.com",
-      path: "/customsearch/v1",
-      params: {
-          key: $apikey,
-          cx: $cx
-          q: ($query | str replace -a " " "+")
-      }
-    } 
-    | url join
-    | http get $in -e
-
-    if ($response | get -o error | is-not-empty) {
-      return-error $"Google API Error: ($response.error.message)"
-    }
-
-    if "items" not-in ($response | columns) {
-      return-error "No results found for your query. Please try a different search or check your connection."
-    }
-
-    let search_result = $response
-      | get items 
-      | first $max_results
-      | select title link displayLink
-    
-
-  let n_result = $search_result | length
-
-  mut content = []
-
-  for i in 0..($n_result - 1) {
-    let web = $search_result | get $i
-    if $verbose {print (echo-c $"retrieving data from: ($web.displayLink)" "green")}
-      
-    let raw_content = try {http get $web.link} catch {""}
-
-    let processed_content = try {
-        $raw_content
-        | html2text --ignore-links --ignore-images --dash-unordered-list
-        | lines 
-        | uniq
-        | to text
-      } catch {
-        $raw_content
-      }
-    
-
-    $content = $content ++ [$processed_content]
-  }
-
-  let final_content = $content | wrap "content"
-  let results = $search_result | merge $final_content
-
-  if $md {
-      mut md_output = ""
-
-      for i in 0..(($results | length) - 1) {
-        let web = $results | get $i
-        
-        $md_output = $md_output + "# " + $web.title + "\n"
-        $md_output = $md_output + "link: " + $web.link + "\n\n"
-        $md_output = $md_output + $web.content + "\n\n"
-      }
-
-      return $md_output
-  } 
-
-  return $results
-}
-
 # fetch and base64 encode audio URLs
 def audiourl [voice text] {
     # url encode text and prepend url
@@ -755,7 +665,7 @@ export def ollama_search [
 
   let ollama_key = get-api-key "ollama"
   mut response = try {
-    http post -t application/json $url -H { Authorization: $"Bearer ($ollama_key)" } $body -e
+    http post -t application/json $url -H { Authorization: $"Bearer ($ollama_key)" } $body -e --max-time 30sec
   } catch {|e|
     return-error $"Ollama search connection failed: ($e.msg)"
   }
@@ -785,37 +695,175 @@ export def ollama_search [
   return $response.results
 }
 
-const engines = ["ollama", "google"]
+# Exa web search fallback (free tier API key: exa_labs)
+export def exa-format-results [
+  results: list
+  --md(-m) = false
+]: nothing -> any {
+  if $md {
+    mut md_output = ""
+    for web in $results {
+      let raw_highlights = ($web | get -o highlights | default [])
+      let content = if ($raw_highlights | describe | str starts-with "string") {
+        $raw_highlights
+      } else {
+        $raw_highlights | each {|h| $h | into string} | str join "\n"
+      }
+      let title = ($web | get -o title | default "")
+      let url = ($web | get -o url | default "")
+      $md_output = $md_output + "# " + $title + "\n"
+      $md_output = $md_output + "link: " + $url + "\n\n"
+      $md_output = $md_output + $content + "\n\n"
+    }
+    return $md_output
+  }
+  $results | each {|web|
+    let raw_highlights = ($web | get -o highlights | default [])
+    let content = if ($raw_highlights | describe | str starts-with "string") {
+      $raw_highlights
+    } else {
+      $raw_highlights | each {|h| $h | into string} | str join "\n"
+    }
+    {
+      title: ($web | get -o title | default "")
+      url: ($web | get -o url | default "")
+      content: $content
+    }
+  }
+}
+
+export def exa-search [
+  query:string
+  --max-results(-n):int = 10
+  --md(-m) = false
+  --verbose(-v) = false
+] {
+  if $verbose {print (echo-g $"searching Exa: ($query)")}
+  let exa_key = get-api-key "exa_labs"
+  let response = try {
+    http post -t application/json -H { "x-api-key": $exa_key } "https://api.exa.ai/search" {
+      query: $query
+      type: "auto"
+      numResults: $max_results
+      contents: { highlights: true }
+    } --allow-errors --max-time 30sec
+  } catch {|e|
+    return-error $"Exa search connection failed: ($e.msg)"
+  }
+  if ($response == null) {
+    return-error "Exa search returned no response"
+  }
+  if ($response | describe) == "string" {
+    let parsed = (try { $response | from json } catch { null })
+    if $parsed == null { return-error "Exa search returned invalid JSON" }
+    return (exa-format-results ($parsed | get -o results | default []) --md=$md)
+  }
+  if ($response | get -o error | is-not-empty) {
+    let err = ($response | get -o error)
+    let err_msg = if ($err | describe) == "string" { $err } else { $err | get -o message | default ($err | to json --raw) }
+    return-error $"Exa API Error: ($err_msg)"
+  }
+  exa-format-results ($response | get -o results | default []) --md=$md
+}
+
+# Gemini Interactions API native Google Search fallback (uses paid key automatically)
+export def gemini-google-search [
+  query:string
+  --max-results(-n):int = 5
+  --md(-m) = false
+  --verbose(-v) = false
+] {
+  if $verbose {print (echo-g $"searching Gemini Google Search: ($query)")}
+  let key = (get-api-key "google.gemini_paid")
+  let url = ({
+    scheme: "https"
+    host: "generativelanguage.googleapis.com"
+    path: "/v1beta/interactions"
+    params: { key: $key }
+  } | url join)
+  let req = {
+    model: "models/gemini-3.5-flash-lite"
+    input: $"Search the web for: ($query). Return concise factual results with source URLs."
+    tools: [{ type: "google_search" }]
+    generation_config: { max_output_tokens: 8192, thinking_level: "minimal" }
+  }
+  let res = try {
+    http post -t application/json -H ["Api-Revision", "2026-05-20"] $url $req --allow-errors --max-time 30sec
+  } catch {|e|
+    return-error $"Gemini search connection failed: ($e.msg)"
+  }
+  if ($res == null) { return-error "Gemini search returned no response" }
+  if ($res | get -o error | is-not-empty) {
+    let err = ($res | get -o error)
+    let err_msg = if ($err | describe) == "string" { $err } else { $err | get -o message | default ($err | to json --raw) }
+    return-error $"Gemini search API Error: ($err_msg)"
+  }
+  let steps = ($res | get -o steps | default [])
+  let txt = ($steps | where type == "model_output" | first | get -o content | default [] | first | get -o text | default "")
+  if ($txt | str trim | is-empty) {
+    return-error "Gemini search returned no text"
+  }
+  let text = ($txt | str trim)
+  if $md { return $text }
+  [{
+    title: "Gemini Google Search"
+    url: ""
+    content: $text
+  }]
+}
+
+const engines = ["ollama", "google", "exa"]
 #wrapper for web search
 export def web_search [
   query:string
-  --engine(-e):string@$engines = "ollama" #'ollama' web search or 'google' search
+  --engine(-e):string@$engines = "ollama" #'ollama' (default), 'google' (Gemini native search), or 'exa'
   --max-results(-n):int = 10
   --md(-m) #output md instead of table
-  --verbose(-v)
+  --verbose(-v) = false
 ] {
-    if $engine not-in ["ollama", "google"] {
+    if $engine not-in $engines {
         return-error $"Invalid engine: ($engine)"
+    }
+
+    if $engine == "exa" {
+        try {
+            return (exa-search $query --max-results $max_results --md=$md --verbose=$verbose)
+        } catch {|e|
+            return-error $"Exa search failed: ($e.msg)"
+        }
     }
 
     if $engine == "google" {
         try {
-            return (google_search $query --max-results $max_results --md $md --verbose $verbose)
+            return (gemini-google-search $query --max-results $max_results --md=$md --verbose=$verbose)
         } catch {|e|
-            return-error $"Google search failed: ($e.msg)"
+            let g_err = (try { $e.msg } catch { $e | to json })
+            if $verbose { print $"GEMINI SEARCH ERROR: ($g_err)" }
+            try {
+                return (exa-search $query --max-results $max_results --md=$md --verbose=$verbose)
+            } catch {|xe|
+                let x_err = (try { $xe.msg } catch { $xe | to json })
+                return-error $"Web search failed. Gemini: ($g_err). Exa: ($x_err)"
+            }
         }
     }
+
     try {
-        ollama_search $query --max-results $max_results --md $md --verbose $verbose
+        return (ollama_search $query --max-results $max_results --md=$md --verbose=$verbose)
     } catch {|e|
-        if $verbose { print "CAUGHT OLLAMA ERROR" }
+        let o_err = (try { $e.msg } catch { $e | to json })
+        if $verbose { print $"OLLAMA SEARCH ERROR: ($o_err)" }
         try {
-            google_search $query --max-results $max_results --md $md --verbose $verbose
+            return (gemini-google-search $query --max-results $max_results --md=$md --verbose=$verbose)
         } catch {|ge|
-            if $verbose { print "CAUGHT GOOGLE ERROR" }
-            let o_err = (try { $e.msg } catch { $e | to json })
             let g_err = (try { $ge.msg } catch { $ge | to json })
-            return-error $"Web search failed. Ollama: ($o_err). Google: ($g_err)"
+            if $verbose { print $"GEMINI SEARCH ERROR: ($g_err)" }
+            try {
+                return (exa-search $query --max-results $max_results --md=$md --verbose=$verbose)
+            } catch {|xe|
+                let x_err = (try { $xe.msg } catch { $xe | to json })
+                return-error $"Web search failed. Ollama: ($o_err). Gemini: ($g_err). Exa: ($x_err)"
+            }
         }
     }
 }

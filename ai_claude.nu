@@ -37,7 +37,7 @@ export def claude_ai [
     --select_preprompt: string          # directly select pre_prompt
     --web_search(-w) = false      #include $web_results web search results in the prompt
     --web_results(-n):int = 5     #number of web results to include
-    --web_engine:string = "google" #how to get web results: 'google' search (+gemini for summary) or ollama (web search)
+    --web_engine:string = "ollama" #how to get web results: ollama (default), google (Gemini native search), or exa
     --document:string             #uses provided document to retrieve the answer
     --verbose = false             # verbose output
 ] {

@@ -2,7 +2,7 @@
 export def update-all-likes [] {
 	let prompt = $"convert ($env.MY_ENV_VARS.linux_backup | path join youtube_music_playlists | path join all_likes.json) into a m3u file using the m3u-converter skill. Save the output file in the same directory, overwrite any existing file"
 	
-	gmn --profile no-mcp --model gemini-4-hydrogen --prompt $prompt
+	gmn --profile no-mcp --model gemini-helium --prompt $prompt
 	sleep 2sec
 	killnode
 }
@@ -36,7 +36,7 @@ const skills = [
 	"cron-update-presupuesto",
 	"longterm-skillopt-optimizer",
 ]
-const gmn_models = ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-carbon-high", "gemini-4-hydrogen-high", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "qwen2.5-coder:7b", "qwen2.5-coder:32b", "codestral", "llama3.1"]
+const gmn_models = ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-carbon-high", "gemini-helium-high", "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "qwen2.5-coder:7b", "qwen2.5-coder:32b", "codestral", "llama3.1"]
 const profiles = ["no-mcp", "minimal", "standard", "webdev", "research", "googlesuit", "googlesuit-media", "imagen", "websearch", "ollama", "full", "notebooklm", "overleaf"]
 
 # Environment overrides for headless gmn cron runs so context-mode bash nudges never hard-deny deterministic commands
