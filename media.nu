@@ -33,19 +33,36 @@ export def "media help" [] {
   ) 
 }
 
+#measure integrated loudness (LUFS) via ffmpeg ebur128
+def probe-audio-lufs [file: string]: nothing -> any {
+  let ffmpeg_bin = if ("/usr/bin/ffmpeg" | path exists) { "/usr/bin/ffmpeg" } else { "ffmpeg" }
+  let res = (^$ffmpeg_bin -hide_banner -i $file -af "ebur128=peak=true" -f null - | complete)
+  if $res.exit_code != 0 {
+    return null
+  }
+  let matches = ($res.stderr | parse --regex 'I:\s*(?<val>[-\d.]+)\s*LUFS')
+  if ($matches | is-empty) {
+    return null
+  }
+  try { $matches | last | get val | into float } catch { null }
+}
+
 #add audio track to video file
 export def "media add-audio" [
   video_file: string      # input video file
   audio_file: string      # input audio file
-  --volume-factor(-v): float = 0.5 # volume factor for background audio
+  --volume-factor(-v): float = 0.5 # volume factor for background audio (linear mode)
+  --target-voice-lufs: float       # optional target integrated LUFS for voice (enables LUFS-calibrated mode with --target-bgm-lufs)
+  --target-bgm-lufs: float         # optional target integrated LUFS for BGM (enables LUFS-calibrated mode with --target-voice-lufs)
   --output(-o): string     # optional output filename
   --notify(-n)             # notify to android via join/tasker
 ] {
+  let ffmpeg_bin = if ("/usr/bin/ffmpeg" | path exists) { "/usr/bin/ffmpeg" } else { "ffmpeg" }
   let v_info = media video-info $video_file
   let v_duration = $v_info.format.duration | into float
   let v_has_audio = $v_info.streams | where codec_type == "audio" | is-not-empty
-  
-  let a_duration = ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $audio_file | str trim | into float
+
+  let a_duration = ^ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $audio_file | str trim | into float
 
   let v_ext = $video_file | path parse | get extension
   let v_stem = $video_file | path parse | get stem
@@ -55,72 +72,92 @@ export def "media add-audio" [
     $output
   }
 
-  mut final_audio = $audio_file
-  mut temp_files = []
+  let tmp_dir = (mktemp --directory --suffix "_media_add_audio")
+  let run_err = (try {
+    mut final_audio = $audio_file
 
-  # Logic for duration adjustment
-  if $a_duration < ($v_duration - 0.1) {
-    # Case B: Looping audio
-    let n_repeats = $v_duration / $a_duration | math ceil | into int
-    let looped_audio = $"tmp_looped_($v_stem).($audio_file | path parse | get extension)"
-    $temp_files = ($temp_files | append $looped_audio)
-    
-    media repeat $audio_file $n_repeats --output $looped_audio
-    $final_audio = $looped_audio
-    
-    # Trim the looped audio to match video length
-    let trimmed_audio = $"tmp_trimmed_($v_stem).($audio_file | path parse | get extension)"
-    $temp_files = ($temp_files | append $trimmed_audio)
-    media cut-audio $final_audio $trimmed_audio 0 ($v_duration | math round | into int)
-    $final_audio = $trimmed_audio
-  } else if $a_duration > ($v_duration + 0.1) {
-    # Case A: Trimming longer audio
-    let trimmed_audio = $"tmp_trimmed_($v_stem).($audio_file | path parse | get extension)"
-    $temp_files = ($temp_files | append $trimmed_audio)
-    media cut-audio $audio_file $trimmed_audio 0 ($v_duration | math round | into int)
-    $final_audio = $trimmed_audio
-  }
+    # Logic for duration adjustment
+    if $a_duration < ($v_duration - 0.1) {
+      # Case B: Looping audio
+      let n_repeats = $v_duration / $a_duration | math ceil | into int
+      let looped_audio = ($tmp_dir | path join $"tmp_looped_($v_stem).($audio_file | path parse | get extension)")
 
-  print (echo-g $"Merging audio into video ($video_file)...")
+      media repeat $audio_file $n_repeats --output $looped_audio
+      $final_audio = $looped_audio
 
-  # Case C vs D: Mixing vs Simple Add
-  let filter = if $v_has_audio {
-    $"[1:a]volume=($volume_factor)[a1];[0:a][a1]amix=inputs=2:duration=first"
-  } else {
-    ""
-  }
-
-  # Final audio path for the try/catch blocks (must be immutable for capture)
-  let final_audio_frozen = $final_audio
-  let filter_frozen = $filter
-  let ofile_frozen = $ofile
-
-  try {
-    print (echo-g "Trying with my-ffmpeg...")
-    if $v_has_audio {
-      my-ffmpeg -i $video_file -i $final_audio_frozen -filter_complex $filter_frozen -map 0:v -c:v copy -c:a aac -b:a 128k $ofile_frozen -y
-    } else {
-      my-ffmpeg -i $video_file -i $final_audio_frozen -map 0:v -map 1:a -c:v copy -c:a aac -b:a 128k $ofile_frozen -y
+      # Trim the looped audio to match video length (ceil prevents truncating fractional tails)
+      let trimmed_audio = ($tmp_dir | path join $"tmp_trimmed_($v_stem).($audio_file | path parse | get extension)")
+      media cut-audio $final_audio $trimmed_audio 0 ($v_duration | math ceil | into int)
+      $final_audio = $trimmed_audio
+    } else if $a_duration > ($v_duration + 0.1) {
+      # Case A: Trimming longer audio (ceil prevents truncating fractional tails)
+      let trimmed_audio = ($tmp_dir | path join $"tmp_trimmed_($v_stem).($audio_file | path parse | get extension)")
+      media cut-audio $audio_file $trimmed_audio 0 ($v_duration | math ceil | into int)
+      $final_audio = $trimmed_audio
     }
-  } catch {
-    print (echo-y "my-ffmpeg failed, falling back to standard ffmpeg...")
-    if $v_has_audio {
-      ffmpeg -i $video_file -i $final_audio_frozen -filter_complex $filter_frozen -map 0:v -c:v copy -c:a aac -b:a 128k $ofile_frozen -y
+
+    print (echo-g $"Merging audio into video ($video_file)...")
+
+    # Case C vs D: Mixing (normalize=0 preserves voice loudness) vs Simple Add
+    let use_lufs = ($target_voice_lufs != null) and ($target_bgm_lufs != null)
+    let filter = if $v_has_audio {
+      if $use_lufs {
+        let bgm_lufs = (probe-audio-lufs $final_audio)
+        if $bgm_lufs == null {
+          error make { msg: "Could not measure BGM loudness for LUFS calibration." }
+        }
+        let raw_gain = $target_bgm_lufs - $bgm_lufs
+        let gain_db = ([([($raw_gain), (-40.0)] | math max), 6.0] | math min) | math round --precision 2
+        let fade_in = ([0.6, ($v_duration / 8.0)] | math min | math round --precision 2)
+        let fade_out_d = ([1.0, ($v_duration / 8.0)] | math min | math round --precision 2)
+        let fade_out_st = ([0.0, ($v_duration - $fade_out_d)] | math max | math round --precision 2)
+        $"[0:a]loudnorm=I=($target_voice_lufs):TP=-1.5:LRA=11,apad=whole_dur=($v_duration)[v0];[1:a]volume=($gain_db)dB,atrim=0:($v_duration),afade=t=in:st=0:d=($fade_in),afade=t=out:st=($fade_out_st):d=($fade_out_d)[b0];[v0][b0]amix=inputs=2:duration=first:normalize=0,atrim=0:($v_duration),alimiter=level=false:limit=-1.5dB:attack=5:release=50[aout]"
+      } else {
+        $"[1:a]volume=($volume_factor)[a1];[0:a][a1]amix=inputs=2:duration=first:normalize=0,alimiter=level=false:limit=-1.5dB:attack=5:release=50[aout]"
+      }
     } else {
-      ffmpeg -i $video_file -i $final_audio_frozen -map 0:v -map 1:a -c:v copy -c:a aac -b:a 128k $ofile_frozen -y
+      ""
     }
+
+    # Final audio path for the try/catch blocks (must be immutable for capture)
+    let final_audio_frozen = $final_audio
+    let filter_frozen = $filter
+    let ofile_frozen = $ofile
+
+    try {
+      print (echo-g "Trying with my-ffmpeg...")
+      if $v_has_audio {
+        my-ffmpeg -i $video_file -i $final_audio_frozen -filter_complex $filter_frozen -map 0:v -map "[aout]" -c:v copy -c:a aac -ar 48000 -b:a 192k $ofile_frozen -y
+      } else {
+        my-ffmpeg -i $video_file -i $final_audio_frozen -map 0:v -map 1:a -c:v copy -c:a aac -ar 48000 -b:a 192k $ofile_frozen -y
+      }
+    } catch {
+      print (echo-y $"my-ffmpeg failed, falling back to ($ffmpeg_bin)...")
+      if $v_has_audio {
+        ^$ffmpeg_bin -i $video_file -i $final_audio_frozen -filter_complex $filter_frozen -map 0:v -map "[aout]" -c:v copy -c:a aac -ar 48000 -b:a 192k $ofile_frozen -y
+      } else {
+        ^$ffmpeg_bin -i $video_file -i $final_audio_frozen -map 0:v -map 1:a -c:v copy -c:a aac -ar 48000 -b:a 192k $ofile_frozen -y
+      }
+    }
+
+    null
+  } catch { |err|
+    $err.msg
+  })
+
+  if ($tmp_dir | path exists) {
+    rm --recursive --force $tmp_dir
   }
 
-  # Cleanup temp files
-  for f in $temp_files {
-    if ($f | path exists) { rm $f }
+  if $run_err != null {
+    error make { msg: $run_err }
   }
 
   if ($ofile | path exists) {
     print (echo-g $"SUCCESS: Audio merged. Output: ($ofile)")
     if $notify { "Audio merge finished!" | tasker send-notification }
   } else {
-    return-error "FFmpeg failed to produce output file."
+    error make { msg: "FFmpeg failed to produce output file." }
   }
 }
 
@@ -955,9 +992,9 @@ export def "media cut-audio" [
   --notify(-n)    #notify to android via join/tasker
 ] {  
   try {
-    my-ffmpeg -ss $start -i $"($infile)" -t $duration -c copy $"($outfile)"
+    my-ffmpeg -y -ss $start -i $"($infile)" -t $duration -c copy $"($outfile)"
   } catch {
-    ffmpeg -ss $start -i $"($infile)" -t $duration -c copy $"($outfile)"
+    ffmpeg -y -ss $start -i $"($infile)" -t $duration -c copy $"($outfile)"
   }
   if $notify {"cut finished!" | tasker send-notification}
 }

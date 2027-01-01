@@ -780,8 +780,8 @@ export def perform-hyprland-backup [
                 print $"  Machine-specific: hyprmoncfg/($hostname).7z - display profiles stored host-keyed"
             }
         } else {
-            print "  Desktop dirs (ubuntu-desktop/): gtk-3.0, gtk-4.0, fontconfig, zathura, ghostty, environment.d, systemd/user, plus optional hypr, waybar, wlogout, swaync, rofi, wallust"
-            print "  Standalone & themes: .gtkrc-2.0, mimeapps.list, ~/.themes -> themes-user.7z"
+            print "  Desktop dirs (ubuntu-desktop/): gtk-3.0, gtk-4.0, fontconfig, zathura, ghostty, conky, environment.d, systemd/user, plus optional hypr, waybar, wlogout, swaync, rofi, wallust"
+            print "  Standalone & themes: .gtkrc-2.0, .conkyrc, mimeapps.list, ~/.themes -> themes-user.7z"
             print "  GNOME settings: gnome-extensions (extensions/24.04/), gnome3-keybind-backup/ (keybindings.dconf, custom-keys.dconf, custom-values.dconf)"
         }
         if $with_apps {
@@ -1031,6 +1031,7 @@ export def perform-hyprland-backup [
                 { dir: "fontconfig", arch: "fontconfig" },
                 { dir: "zathura", arch: "zathura" },
                 { dir: "ghostty", arch: "ghostty" },
+                { dir: "conky", arch: "conky" },
                 { dir: "environment.d", arch: "environment" },
                 { dir: "waybar", arch: "waybar" },
                 { dir: "hypr", arch: "hypr" },
@@ -1044,7 +1045,7 @@ export def perform-hyprland-backup [
                 if ($comp_path | path exists) {
                     let arch_file = ($staging_dir | path join $"($item.arch).7z")
                     try {
-                        let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" $arch_file $comp_path } | complete)
+                        let res = (do { ^7z a -t7z -snl -m0=lzma2 -mx=9 -ms=on -mmt=on "-xr!*.bak" "-xr!.git" $arch_file $comp_path } | complete)
                         if $res.exit_code == 0 and ($arch_file | path exists) {
                             mv -f $arch_file ($dst_dir | path join $"($item.arch).7z")
                         } else {
@@ -1066,6 +1067,15 @@ export def perform-hyprland-backup [
             }
             if ($gtkrc_src | path exists) {
                 cp -f $gtkrc_src ($dst_dir | path join ".gtkrc-2.0")
+            }
+
+            let conkyrc_src = if (($eff_home | path join ".conkyrc") | path exists) {
+                ($eff_home | path join ".conkyrc")
+            } else {
+                ($src_dir | path join ".conkyrc")
+            }
+            if ($conkyrc_src | path exists) {
+                cp -f $conkyrc_src ($dst_dir | path join ".conkyrc")
             }
 
             let mime_src = ($src_dir | path join "mimeapps.list")
@@ -1171,7 +1181,7 @@ export def perform-hyprland-restore [
             let hmc_state = if ($hmc_arch | path exists) { "present" } else { "absent" }
             print $"  Machine-specific archive: hyprmoncfg/($hmc_hostname).7z - ($hmc_state)"
         } else {
-            print "  Ubuntu desktop: themes-user.7z -> ~/.themes, gnome-extensions (extensions/24.04/), gnome3-keybind-backup/"
+            print "  Ubuntu desktop: .conkyrc -> ~/.conkyrc, themes-user.7z -> ~/.themes, gnome-extensions (extensions/24.04/), gnome3-keybind-backup/"
         }
         if $with_apps {
             let app_list = if $cachyos {
@@ -1326,6 +1336,17 @@ export def perform-hyprland-restore [
             try { cp -f $gtkrc_b ($eff_home | path join ".gtkrc-2.0") } catch {}
         } else {
             try { cp -f $gtkrc_b ($dst_dir | path join ".gtkrc-2.0") } catch {}
+        }
+    }
+
+    if (not $cachyos) {
+        let conkyrc_b = ($src_dir | path join ".conkyrc")
+        if ($conkyrc_b | path exists) {
+            if ($target_dir | is-empty) or ($home_dir | is-not-empty) {
+                try { cp -f $conkyrc_b ($eff_home | path join ".conkyrc") } catch {}
+            } else {
+                try { cp -f $conkyrc_b ($dst_dir | path join ".conkyrc") } catch {}
+            }
         }
     }
 
@@ -1553,6 +1574,9 @@ export def perform-hyprland-restore [
     }
     for plugin_script in (glob ($dst_dir | path join "omarchy" "plugins" "*" "scripts" "*")) {
         try { chmod +x $plugin_script } catch {}
+    }
+    for conky_script in (glob ($dst_dir | path join "conky" "scripts" "*.nu")) {
+        try { chmod +x $conky_script } catch {}
     }
 
     # Ubuntu themes & GNOME settings restore

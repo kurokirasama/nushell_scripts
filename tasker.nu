@@ -187,18 +187,46 @@ export def "tasker-join sms" [
 }
 
 def get-tasker-server [device: string, select_device: bool] {
-  let device = if not $select_device {
+  let tasker_server = ($env.MY_ENV_VARS | get -o tasker_server | default {})
+  let devices = ($tasker_server | get -o devices | default {})
+  let device_key = if not $select_device {
       $device
     } else {
-      $env.MY_ENV_VARS.tasker_server.devices
+      $devices
       | columns
       | input list -f (echo-g "select device:")
     }
-  
 
-  let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
-  let server = open ($env.MY_ENV_VARS.tasker_server.devices | get $device | get file ) | get $device_name
-  return $server
+  let device_cfg = ($devices | get -o $device_key)
+  if ($device_cfg == null) or (($device_cfg | describe | str starts-with "record") == false) {
+    return-error $"Unknown Tasker device '($device_key)'."
+  }
+
+  let device_name = ($device_cfg | get -o name)
+  let server_file = ($device_cfg | get -o file)
+  if ($device_name | is-empty) or ($server_file | is-empty) {
+    return-error $"Tasker device '($device_key)' is missing name or server file configuration."
+  }
+
+  let server_path = ($server_file | path expand)
+  if not ($server_path | path exists) {
+    return-error $"Tasker server file not found: ($server_path)"
+  }
+
+  let server_map = (try {
+    open --raw $server_path | from json
+  } catch {
+    null
+  })
+  if ($server_map == null) or (($server_map | describe | str starts-with "record") == false) {
+    return-error $"Tasker server file is not valid JSON: ($server_path)"
+  }
+
+  let server = ($server_map | get -o $device_name)
+  if ($server == null) or (($server | describe) != "string") or ($server | str trim | is-empty) {
+    return-error $"No Tasker server URL configured for device '($device_key)' (($device_name)) in ($server_path)."
+  }
+  $server | str trim
 }
 
 #say via tasker http server
@@ -217,7 +245,6 @@ export def "tasker tts" [
 	}
 
 	try {
-		let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 		let server = get-tasker-server $device $select_device
 
 		http get $"($server)/command?say=($text | url encode)&language=($language)" --max-time $max_time --allow-errors | ignore
@@ -236,7 +263,6 @@ export def "tasker send-notification" [
 	let title = get-input ("from " + $env.HOST) $title
 	
 	try {
-		let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 		let server = get-tasker-server $device $select_device
 		
 		http get $"($server)/command?notification=($text | url encode)&title=($title | url encode)" --max-time $max_time --allow-errors | ignore
@@ -254,7 +280,6 @@ export def "tasker sms" [
 	let sms = get-input $in $text
 	
 	try {
-		let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 		let server = get-tasker-server $device $select_device
 
 		http get $"($server)/command?sms=($text | url encode)&phone=($phone)" --max-time $max_time --allow-errors | ignore
@@ -272,7 +297,6 @@ export def "tasker phone-call" [
 	let title = "phone call started from " + $env.HOST + " to " + $phone
 	
 	try {
-		let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 		let server = get-tasker-server $device $select_device
 
 		http get $"($server)/command?call=($phone | url encode)&title=($title | url encode)" --max-time $max_time --allow-errors | ignore
@@ -301,7 +325,6 @@ export def "tasker phone-info" [
 	let phone = get-input $in $phone
 	
 	try {
-		let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 		let server = get-tasker-server $device $select_device
 		let response = http get $"($server)/command?info=info" -f --max-time $max_time
 
@@ -316,7 +339,6 @@ export def "tasker autosync" [
 	--device(-d):string = "main"
 	--select_device(-s)
 ] {	
-	let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 	let server = get-tasker-server $device $select_device
 	http get $"($server)/command?autosync=autosync" -f
 }
@@ -329,7 +351,6 @@ export def "tasker media-volume" [
 ] {
 	let volume = get-input $in $volume
 	
-	let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 	let server = get-tasker-server $device $select_device
 
 	http get $"($server)/command?mediavolume=($volume)" | ignore
@@ -340,7 +361,6 @@ export def "tasker get-clipboard" [
 	--device(-d):string = "main"
 	--select_device(-s)
 ] {
-	let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 	let server = get-tasker-server $device $select_device
 
 	http get $"($server)/command?getclipboard=getclipboard"
@@ -354,7 +374,6 @@ export def "tasker set-clipboard" [
 ] {
 	let text = get-input $in $text
 
-	let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 	let server = get-tasker-server $device $select_device
 
 	http get $"($server)/command?setclipboard=($text)" | ignore
@@ -365,7 +384,6 @@ export def "tasker get-location" [
 	--device(-d):string = "main"
 	--select_device(-s)
 ] {
-	let device_name = $env.MY_ENV_VARS.tasker_server.devices | get $device | get name
 	let server = get-tasker-server $device $select_device
 
 	http get $"($server)/command?getlocation=getlocation"

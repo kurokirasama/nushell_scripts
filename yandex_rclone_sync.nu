@@ -1201,6 +1201,10 @@ export def "ydx sync disable-daemon" [
     }
   }
 
+  if (not $dry_run) and (not ($autostart_disabled | is-empty)) {
+    ^systemctl --user daemon-reload | complete | ignore
+  }
+
   mut hypr_updated = []
   for target in $hypr_targets {
     if ($target.path | path exists) {

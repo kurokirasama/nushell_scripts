@@ -491,13 +491,69 @@ export def format-drift-markdown [
     $draft_lines | str join (char nl)
 }
 
+# 4b. collect-pending-draft-packages
+# Summary: Scans un-implemented drafts in drafts_dir for target_host and returns already-pending package names by category.
+# Parameters:
+#   drafts_dir: Directory containing pending *.md drift drafts
+#   target_host: Hostname to scope deduplication to
+export def collect-pending-draft-packages [
+    drafts_dir: string
+    target_host: string
+]: nothing -> record<new_official: list<string>, new_aur: list<string>, missing_official: list<string>, missing_aur: list<string>> {
+    if not ($drafts_dir | path exists) {
+        return { new_official: [], new_aur: [], missing_official: [], missing_aur: [] }
+    }
+
+    let draft_files = (glob $"($drafts_dir)/*.md")
+    mut new_off = []
+    mut new_aur = []
+    mut missing_off = []
+    mut missing_aur = []
+
+    for f in $draft_files {
+        let raw = (try { open --raw $f } catch { "" })
+        if ($raw =~ 'implemented:\s*true') {
+            continue
+        }
+        let parsed = (try { parse-drift-draft $f } catch { null })
+        if ($parsed == null) {
+            continue
+        }
+        if ($parsed.target_host != null) and ($parsed.target_host != "") and ($parsed.target_host != $target_host) {
+            continue
+        }
+        for item in $parsed.items {
+            if ($item.is_missing? | default false) {
+                if $item.target == "aur" {
+                    $missing_aur = ($missing_aur | append $item.name)
+                } else {
+                    $missing_off = ($missing_off | append $item.name)
+                }
+            } else {
+                if $item.target == "aur" {
+                    $new_aur = ($new_aur | append $item.name)
+                } else {
+                    $new_off = ($new_off | append $item.name)
+                }
+            }
+        }
+    }
+
+    {
+        new_official: ($new_off | sort | uniq),
+        new_aur: ($new_aur | sort | uniq),
+        missing_official: ($missing_off | sort | uniq),
+        missing_aur: ($missing_aur | sort | uniq)
+    }
+}
+
 # 5. write-drift-draft
-# Summary: Generates a dated review draft atomically in Obsidian AGENTS_MEMORY/_drafts_drifts.
+# Summary: Generates a dated review draft atomically in Obsidian AGENTS_MEMORY/_drafts_drifts, deduplicating items already covered by pending drafts unless --force is set.
 # Parameters:
 #   audit_res: Record returned by audit-system-drift
 #   --drafts-dir: Target directory (defaults to AGENTS_MEMORY/_drafts_drifts)
 #   --date: Optional date string
-#   --force: Overwrite today's draft even if existing
+#   --force: Bypass pending-draft deduplication and overwrite today's draft even if existing
 #   --dry-run: Simulate without writing to disk
 # Example: write-drift-draft $res --dry-run
 export def write-drift-draft [
@@ -520,11 +576,65 @@ export def write-drift-draft [
             created: false,
             path: null,
             reason: "zero_drift",
+            deduplicated_count: 0,
             message: "No package drift detected against repository. No review draft needed."
         }
     }
 
     let host = ($audit_res.target_host? | default (detect-host-name))
+
+    let pending = if $force {
+        { new_official: [], new_aur: [], missing_official: [], missing_aur: [] }
+    } else {
+        collect-pending-draft-packages $target_dir $host
+    }
+
+    let orig_new_off = ($audit_res.drift.new_official? | default [])
+    let orig_new_aur = ($audit_res.drift.new_aur? | default [])
+    let orig_miss_off = ($audit_res.drift.missing_official? | default [])
+    let orig_miss_aur = ($audit_res.drift.missing_aur? | default [])
+
+    let eff_new_off = ($orig_new_off | where { |p| not ($p in $pending.new_official) })
+    let eff_new_aur = ($orig_new_aur | where { |p| not ($p in $pending.new_aur) })
+    let eff_miss_off = ($orig_miss_off | where { |p| not ($p in $pending.missing_official) })
+    let eff_miss_aur = ($orig_miss_aur | where { |p| not ($p in $pending.missing_aur) })
+
+    let eff_total = (($eff_new_off | length) + ($eff_new_aur | length) + ($eff_miss_off | length) + ($eff_miss_aur | length))
+    let deduplicated_count = (
+        (($orig_new_off | length) - ($eff_new_off | length))
+        + (($orig_new_aur | length) - ($eff_new_aur | length))
+        + (($orig_miss_off | length) - ($eff_miss_off | length))
+        + (($orig_miss_aur | length) - ($eff_miss_aur | length))
+    )
+
+    if ($eff_total == 0) and ($deduplicated_count > 0) {
+        return {
+            created: false,
+            path: null,
+            reason: "duplicate_pending",
+            deduplicated_count: $deduplicated_count,
+            message: $"All ($deduplicated_count) drifted packages are already covered by pending drafts for ($host). Skipping duplicate draft."
+        }
+    }
+
+    let eff_counts = ($audit_res.counts
+        | upsert new_official ($eff_new_off | length)
+        | upsert new_aur ($eff_new_aur | length)
+        | upsert missing_official ($eff_miss_off | length)
+        | upsert missing_aur ($eff_miss_aur | length)
+        | upsert total_drift $eff_total
+    )
+    let eff_drift = ($audit_res.drift
+        | upsert new_official $eff_new_off
+        | upsert new_aur $eff_new_aur
+        | upsert missing_official $eff_miss_off
+        | upsert missing_aur $eff_miss_aur
+    )
+    let effective_audit_res = ($audit_res
+        | upsert counts $eff_counts
+        | upsert drift $eff_drift
+    )
+
     let draft_filename = $"($d)_($host).md"
     let draft_path = $"($target_dir)/($draft_filename)"
 
@@ -535,7 +645,9 @@ export def write-drift-draft [
             path: $draft_path,
             date: $d,
             target_host: $host,
-            counts: $audit_res.counts,
+            counts: $eff_counts,
+            deduplicated_count: $deduplicated_count,
+            effective_audit_res: $effective_audit_res,
             message: ("(DRY-RUN) Draft would be written to " + $draft_path)
         }
     }
@@ -546,23 +658,32 @@ export def write-drift-draft [
 
     if ($check_path != null) and (not $force) {
         let existing_content = (open --raw $check_path)
-        if ($existing_content =~ "implemented: true") {
+        if ($existing_content =~ 'implemented:\s*true') or ($deduplicated_count > 0) {
             let timestamp_suffix = (date now | format date "%H%M%S")
-            let suffixed_path = $"($target_dir)/($d)_($host)_($timestamp_suffix).md"
-            let content = (format-drift-markdown $audit_res --date $d)
-            $content | save -f $suffixed_path
+            mut suffixed_path = $"($target_dir)/($d)_($host)_($timestamp_suffix).md"
+            mut suffix_idx = 1
+            while ($suffixed_path | path exists) {
+                $suffixed_path = $"($target_dir)/($d)_($host)_($timestamp_suffix)_($suffix_idx).md"
+                $suffix_idx = $suffix_idx + 1
+            }
+            let content = (format-drift-markdown $effective_audit_res --date $d)
+            let tmp_suffixed = $"($target_dir)/.tmp_($suffixed_path | path basename)"
+            $content | save -f $tmp_suffixed
+            mv -f $tmp_suffixed $suffixed_path
             return {
                 created: true,
                 path: $suffixed_path,
                 date: $d,
                 target_host: $host,
-                counts: $audit_res.counts,
+                counts: $eff_counts,
+                deduplicated_count: $deduplicated_count,
+                effective_audit_res: $effective_audit_res,
                 message: $"Draft created at ($suffixed_path)"
             }
         }
     }
 
-    let content = (format-drift-markdown $audit_res --date $d)
+    let content = (format-drift-markdown $effective_audit_res --date $d)
     let tmp_path = $"($target_dir)/.tmp_($draft_filename)"
     $content | save -f $tmp_path
     mv -f $tmp_path $draft_path
@@ -572,7 +693,9 @@ export def write-drift-draft [
         path: $draft_path,
         date: $d,
         target_host: $host,
-        counts: $audit_res.counts,
+        counts: $eff_counts,
+        deduplicated_count: $deduplicated_count,
+        effective_audit_res: $effective_audit_res,
         message: $"Draft successfully written to ($draft_path)"
     }
 }
@@ -802,6 +925,7 @@ export def parse-drift-draft [draft_path: string]: nothing -> record {
 
         let is_official = ($sec =~ 'Official Repo') or ($sec =~ 'package_lists\.json\.official')
         let is_aur = ($sec =~ 'AUR') or ($sec =~ 'package_lists\.json\.aur')
+        let is_missing = ($sec =~ 'Missing locally')
 
         mut decision = "unresolved"
         mut action = "unresolved"
@@ -834,7 +958,8 @@ export def parse-drift-draft [draft_path: string]: nothing -> record {
             target: $target,
             op: $op,
             decision: $decision,
-            action: $action
+            action: $action,
+            is_missing: $is_missing
         }
     })
 
@@ -846,22 +971,87 @@ export def parse-drift-draft [draft_path: string]: nothing -> record {
     }
 }
 
+# Update official/aur lists on a host record while preserving extra metadata keys (e.g. type).
+def _update-host-packages [
+    host_entry: record
+    official: list<string>
+    aur: list<string>
+]: nothing -> record {
+    $host_entry
+    | upsert official ($official | sort | uniq)
+    | upsert aur ($aur | sort | uniq)
+}
+
+# Resolve a non-colliding destination path in processed_drafts/.
+def _resolve-archive-target [
+    proc_dir: string
+    filename: string
+]: nothing -> string {
+    let primary = ($proc_dir | path join $filename)
+    if not ($primary | path exists) {
+        return $primary
+    }
+    let parsed = ($filename | path parse)
+    let stamp = (date now | format date "%Y%m%d_%H%M%S")
+    mut idx = 1
+    mut candidate = ($proc_dir | path join $"($parsed.stem)_archived_($stamp)_($idx).($parsed.extension)")
+    while ($candidate | path exists) {
+        $idx = $idx + 1
+        $candidate = ($proc_dir | path join $"($parsed.stem)_archived_($stamp)_($idx).($parsed.extension)")
+    }
+    $candidate
+}
+
+# Return true when an unresolved draft item is already settled by manifest, rejected, base, or standalone state.
+def _is-item-settled [
+    item: record
+    expected_all: list<string>
+    rej_off: list<string>
+    rej_aur: list<string>
+    base_off: list<string>
+    base_aur: list<string>
+    standalone_managed: list<string>
+]: nothing -> bool {
+    let name = $item.name
+    let is_aur = ($item.target == "aur")
+    let rej_cat = if $is_aur { $rej_aur } else { $rej_off }
+    let base_cat = if $is_aur { $base_aur } else { $base_off }
+    if ($item.is_missing? | default false) {
+        return (not ($name in $expected_all))
+    }
+    match $item.op {
+        "add" => {
+            ($name in $expected_all) or ($name in $rej_cat) or ($name in $base_cat) or ($name in $standalone_managed)
+        }
+        "remove" => { not ($name in $expected_all) }
+        _ => { not ($name in $expected_all) }
+    }
+}
+
 # 8. apply-drift-draft
-# Summary: Applies approved decisions to package_lists.json (shared/hosts), executes local installations, and updates rejected_drift.json, pushing via ai git-push -G.
+# Summary: Applies approved decisions to package_lists.json (shared/hosts), executes local installations, and updates rejected_drift.json, committing only scoped manifest files when changed.
 # Parameters:
 #   draft_path: Path to the draft file
 #   --package-lists-path: Override path to package_lists.json
 #   --rejected-drift-path: Override path to rejected_drift.json
+#   --base-packages-path: Override path to base_packages.json
 #   --processed-dir: Override path to processed_drafts directory
+#   --repo-dir: Override git repository root for scoped staging/commit
+#   --mock-standalone: Override standalone-managed package list for testing
+#   --standalone-dirs: Override directories scanned for standalone binaries
 #   --dry-run: Preview without modifying files or installing packages
-#   --no-push: Skip executing ai git-push -G
+#   --no-push: Skip committing and pushing manifest changes
 # Example: apply-drift-draft "/path/to/draft.md"
 export def apply-drift-draft [
     draft_path: string
     --package-lists-path: string
     --rejected-drift-path: string
+    --base-packages-path: string
     --processed-dir: string
+    --repo-dir: string
     --target-host: string
+    --mock-standalone: list<string>
+    --standalone-dirs: list<string>
     --dry-run
     --no-push
     --skip-install
@@ -870,6 +1060,7 @@ export def apply-drift-draft [
 ]: nothing -> record {
     let pkg_file = if ($package_lists_path != null) { $package_lists_path } else { get-default-package-lists-path }
     let rej_file = if ($rejected_drift_path != null) { $rejected_drift_path } else { get-default-rejected-path }
+    let base_file = if ($base_packages_path != null) { $base_packages_path } else { get-default-base-packages-path }
     let proc_dir = if ($processed_dir != null) { $processed_dir } else { get-default-processed-dir }
 
     if not ($pkg_file | path exists) {
@@ -882,27 +1073,111 @@ export def apply-drift-draft [
     let is_local_host = ($draft_host == null or $draft_host == "" or $draft_host == $current_host)
     let items = $parsed.items
 
+    if ($items | is-empty) {
+        return {
+            processed: false,
+            manifest_changed: false,
+            skipped_superseded: [],
+            settled_count: 0,
+            draft_path: $draft_path,
+            archive_path: null,
+            approved_count: 0,
+            rejected_count: 0,
+            unresolved_count: 0,
+            archived: false,
+            message: "No package entries parsed from draft. Leaving file untouched."
+        }
+    }
+
+    let repo_data = (open $pkg_file)
+    let is_hierarchical = ("shared" in $repo_data)
+    let hosts_pre = if $is_hierarchical { ($repo_data.hosts? | default {}) } else { {} }
+    let host_pre_entry = if ($draft_host in ($hosts_pre | columns)) { $hosts_pre | get $draft_host } else { { official: [], aur: [] } }
+    let expected_all = if $is_hierarchical {
+        ($repo_data.shared.official? | default [])
+        | append ($repo_data.shared.aur? | default [])
+        | append ($host_pre_entry.official? | default [])
+        | append ($host_pre_entry.aur? | default [])
+        | sort
+        | uniq
+    } else {
+        ($repo_data.official? | default [])
+        | append ($repo_data.aur? | default [])
+        | sort
+        | uniq
+    }
+
+    let rej_exists = ($rej_file | path exists)
+    let rej_data = if $rej_exists {
+        open $rej_file
+    } else {
+        { official: [], aur: [], files: [] }
+    }
+    let rej_off_pre = ($rej_data.official? | default [])
+    let rej_aur_pre = ($rej_data.aur? | default [])
+
+    let base_data = if ($base_file | path exists) {
+        try { open $base_file } catch { { official: [], aur: [] } }
+    } else {
+        { official: [], aur: [] }
+    }
+    let base_off = ($base_data.official? | default [])
+    let base_aur = ($base_data.aur? | default [])
+
+    let standalone_managed = if ($mock_standalone != null) {
+        $mock_standalone
+    } else if ($standalone_dirs != null) {
+        detect-standalone-managed --standalone-dirs $standalone_dirs
+    } else {
+        detect-standalone-managed
+    }
+
     let approved_items = ($items | where decision == "approved")
     let rejected_items = ($items | where decision == "rejected")
     let unresolved_items = ($items | where decision == "unresolved")
 
-    if (($approved_items | length) == 0) and (($rejected_items | length) == 0) {
+    let settled_unresolved = ($unresolved_items | where { |it|
+        _is-item-settled $it $expected_all $rej_off_pre $rej_aur_pre $base_off $base_aur $standalone_managed
+    })
+    let genuinely_unresolved = ($unresolved_items | where { |it|
+        not (_is-item-settled $it $expected_all $rej_off_pre $rej_aur_pre $base_off $base_aur $standalone_managed)
+    })
+
+    if (($approved_items | length) == 0) and (($rejected_items | length) == 0) and (($genuinely_unresolved | length) > 0) {
         return {
             processed: false,
+            manifest_changed: false,
+            skipped_superseded: [],
+            settled_count: ($settled_unresolved | length),
             draft_path: $draft_path,
+            archive_path: null,
             approved_count: 0,
             rejected_count: 0,
-            unresolved_count: ($unresolved_items | length),
+            unresolved_count: ($genuinely_unresolved | length),
             archived: false,
             message: "No approved or rejected items found. Draft remains in _drafts_drifts/."
         }
     }
 
-    let add_shared_off = ($items | where action == "add_shared" and target == "official" | get name)
-    let add_shared_aur = ($items | where action == "add_shared" and target == "aur" | get name)
+    let raw_add_shared_off = ($items | where action == "add_shared" and target == "official" | get name)
+    let raw_add_shared_aur = ($items | where action == "add_shared" and target == "aur" | get name)
+    let raw_add_host_off = ($items | where action == "add_host" and target == "official" | get name)
+    let raw_add_host_aur = ($items | where action == "add_host" and target == "aur" | get name)
 
-    let add_host_off = ($items | where action == "add_host" and target == "official" | get name)
-    let add_host_aur = ($items | where action == "add_host" and target == "aur" | get name)
+    let skip_shared_off = ($raw_add_shared_off | where { |p| ($p in $rej_off_pre) or (($p in $standalone_managed) and not ($p in $expected_all)) })
+    let skip_host_off = ($raw_add_host_off | where { |p| ($p in $rej_off_pre) or (($p in $standalone_managed) and not ($p in $expected_all)) })
+    let skip_shared_aur = ($raw_add_shared_aur | where { |p| ($p in $rej_aur_pre) or (($p in $standalone_managed) and not ($p in $expected_all)) })
+    let skip_host_aur = ($raw_add_host_aur | where { |p| ($p in $rej_aur_pre) or (($p in $standalone_managed) and not ($p in $expected_all)) })
+
+    let skipped_superseded = ($skip_shared_off | append $skip_host_off | append $skip_shared_aur | append $skip_host_aur | sort | uniq)
+    for pkg in $skipped_superseded {
+        print $"Warning: Skipping superseded package '($pkg)' — already rejected or standalone-managed."
+    }
+
+    let add_shared_off = ($raw_add_shared_off | where { |p| not ($p in $skip_shared_off) })
+    let add_shared_aur = ($raw_add_shared_aur | where { |p| not ($p in $skip_shared_aur) })
+    let add_host_off = ($raw_add_host_off | where { |p| not ($p in $skip_host_off) })
+    let add_host_aur = ($raw_add_host_aur | where { |p| not ($p in $skip_host_aur) })
 
     let remove_shared_off = ($items | where action == "remove_shared" and target == "official" | get name)
     let remove_shared_aur = ($items | where action == "remove_shared" and target == "aur" | get name)
@@ -917,18 +1192,11 @@ export def apply-drift-draft [
     let reject_off = ($items | where action == "reject" and target == "official" | get name)
     let reject_aur = ($items | where action == "reject" and target == "aur" | get name)
 
-    # 1. Update package_lists.json
-    let repo_data = (open $pkg_file)
-    let is_hierarchical = ("shared" in $repo_data)
-
+    # 1. Update package_lists.json while preserving host metadata keys (e.g. type)
     let updated_pkg_data = if $is_hierarchical {
         mut shared_off = ($repo_data.shared.official? | default [])
         mut shared_aur = ($repo_data.shared.aur? | default [])
         mut hosts_map = ($repo_data.hosts? | default {})
-
-        if not ($draft_host in ($hosts_map | columns)) {
-            $hosts_map = ($hosts_map | insert $draft_host { official: [], aur: [] })
-        }
 
         # 1. add_shared
         if ($add_shared_off | is-not-empty) {
@@ -937,7 +1205,7 @@ export def apply-drift-draft [
                 let h_val = ($hosts_map | get $h)
                 let h_off = ($h_val.official? | default [] | where not ($it in $add_shared_off))
                 let h_aur = ($h_val.aur? | default [])
-                $hosts_map = ($hosts_map | upsert $h { official: ($h_off | sort | uniq), aur: ($h_aur | sort | uniq) })
+                $hosts_map = ($hosts_map | upsert $h (_update-host-packages $h_val $h_off $h_aur))
             }
         }
         if ($add_shared_aur | is-not-empty) {
@@ -946,20 +1214,26 @@ export def apply-drift-draft [
                 let h_val = ($hosts_map | get $h)
                 let h_off = ($h_val.official? | default [])
                 let h_aur = ($h_val.aur? | default [] | where not ($it in $add_shared_aur))
-                $hosts_map = ($hosts_map | upsert $h { official: ($h_off | sort | uniq), aur: ($h_aur | sort | uniq) })
+                $hosts_map = ($hosts_map | upsert $h (_update-host-packages $h_val $h_off $h_aur))
             }
         }
 
         # 2. add_host
         if ($add_host_off | is-not-empty) {
+            if not ($draft_host in ($hosts_map | columns)) {
+                $hosts_map = ($hosts_map | insert $draft_host { official: [], aur: [] })
+            }
             let curr_h_val = ($hosts_map | get $draft_host)
-            let updated_h_off = ($curr_h_val.official? | default [] | append $add_host_off | sort | uniq)
-            $hosts_map = ($hosts_map | upsert $draft_host { official: $updated_h_off, aur: ($curr_h_val.aur? | default []) })
+            let updated_h_off = ($curr_h_val.official? | default [] | append $add_host_off)
+            $hosts_map = ($hosts_map | upsert $draft_host (_update-host-packages $curr_h_val $updated_h_off ($curr_h_val.aur? | default [])))
         }
         if ($add_host_aur | is-not-empty) {
+            if not ($draft_host in ($hosts_map | columns)) {
+                $hosts_map = ($hosts_map | insert $draft_host { official: [], aur: [] })
+            }
             let curr_h_val = ($hosts_map | get $draft_host)
-            let updated_h_aur = ($curr_h_val.aur? | default [] | append $add_host_aur | sort | uniq)
-            $hosts_map = ($hosts_map | upsert $draft_host { official: ($curr_h_val.official? | default []), aur: $updated_h_aur })
+            let updated_h_aur = ($curr_h_val.aur? | default [] | append $add_host_aur)
+            $hosts_map = ($hosts_map | upsert $draft_host (_update-host-packages $curr_h_val ($curr_h_val.official? | default []) $updated_h_aur))
         }
 
         # 3. remove_shared
@@ -969,7 +1243,7 @@ export def apply-drift-draft [
                 let h_val = ($hosts_map | get $h)
                 let h_off = ($h_val.official? | default [] | where not ($it in $remove_shared_off))
                 let h_aur = ($h_val.aur? | default [])
-                $hosts_map = ($hosts_map | upsert $h { official: ($h_off | sort | uniq), aur: ($h_aur | sort | uniq) })
+                $hosts_map = ($hosts_map | upsert $h (_update-host-packages $h_val $h_off $h_aur))
             }
         }
         if ($remove_shared_aur | is-not-empty) {
@@ -978,7 +1252,7 @@ export def apply-drift-draft [
                 let h_val = ($hosts_map | get $h)
                 let h_off = ($h_val.official? | default [])
                 let h_aur = ($h_val.aur? | default [] | where not ($it in $remove_shared_aur))
-                $hosts_map = ($hosts_map | upsert $h { official: ($h_off | sort | uniq), aur: ($h_aur | sort | uniq) })
+                $hosts_map = ($hosts_map | upsert $h (_update-host-packages $h_val $h_off $h_aur))
             }
         }
 
@@ -994,7 +1268,7 @@ export def apply-drift-draft [
                 } else {
                     $h_off = ($h_off | append $exclude_host_off)
                 }
-                $hosts_map = ($hosts_map | upsert $h { official: ($h_off | sort | uniq), aur: ($h_aur | sort | uniq) })
+                $hosts_map = ($hosts_map | upsert $h (_update-host-packages $h_val $h_off $h_aur))
             }
         }
         if ($exclude_host_aur | is-not-empty) {
@@ -1008,17 +1282,16 @@ export def apply-drift-draft [
                 } else {
                     $h_aur = ($h_aur | append $exclude_host_aur)
                 }
-                $hosts_map = ($hosts_map | upsert $h { official: ($h_off | sort | uniq), aur: ($h_aur | sort | uniq) })
+                $hosts_map = ($hosts_map | upsert $h (_update-host-packages $h_val $h_off $h_aur))
             }
         }
 
-        {
-            shared: {
-                official: ($shared_off | sort | uniq),
-                aur: ($shared_aur | sort | uniq)
-            },
-            hosts: $hosts_map
+        $repo_data
+        | upsert shared {
+            official: ($shared_off | sort | uniq),
+            aur: ($shared_aur | sort | uniq)
         }
+        | upsert hosts $hosts_map
     } else {
         # Legacy flat schema fallback
         mut curr_off = ($repo_data.official? | default [])
@@ -1034,20 +1307,14 @@ export def apply-drift-draft [
         if ($all_aur_adds | is-not-empty) { $curr_aur = ($curr_aur | append $all_aur_adds) }
         if ($all_aur_removes | is-not-empty) { $curr_aur = ($curr_aur | where not ($it in $all_aur_removes)) }
 
-        {
-            official: ($curr_off | sort | uniq),
-            aur: ($curr_aur | sort | uniq)
-        }
+        $repo_data
+        | upsert official ($curr_off | sort | uniq)
+        | upsert aur ($curr_aur | sort | uniq)
     }
 
     # 2. Update rejected_drift.json
-    let rej_data = if ($rej_file | path exists) {
-        open $rej_file
-    } else {
-        { official: [], aur: [], files: [] }
-    }
-    mut r_off = ($rej_data.official? | default [])
-    mut r_aur = ($rej_data.aur? | default [])
+    mut r_off = $rej_off_pre
+    mut r_aur = $rej_aur_pre
     let r_files = ($rej_data.files? | default [])
 
     if ($reject_off | is-not-empty) {
@@ -1063,6 +1330,15 @@ export def apply-drift-draft [
         files: $r_files
     }
 
+    let pkg_changed = ($updated_pkg_data != $repo_data)
+    let has_rejections = (($reject_off | is-not-empty) or ($reject_aur | is-not-empty))
+    let rej_changed = if $rej_exists {
+        $updated_rej_data != $rej_data
+    } else {
+        $has_rejections
+    }
+    let manifest_changed = ($pkg_changed or $rej_changed)
+
     # 3. Local package installation for install_local
     if $is_local_host and ($all_to_install | is-not-empty) and (not $dry_run) and (not $skip_install) {
         try {
@@ -1075,15 +1351,22 @@ export def apply-drift-draft [
         print $"Skipping local installation of ($all_to_install | length) packages: draft targets '($draft_host)', but current host is '($current_host)'."
     }
 
+    let has_pending_local_install = ((not $is_local_host) and ($all_to_install | is-not-empty))
+    let will_archive = ((($genuinely_unresolved | length) == 0) and (not $has_pending_local_install))
+
     if $dry_run {
         return {
             processed: true,
             dry_run: true,
+            manifest_changed: $manifest_changed,
+            skipped_superseded: $skipped_superseded,
+            settled_count: ($settled_unresolved | length),
             draft_path: $draft_path,
+            archive_path: null,
             target_host: $draft_host,
             approved_count: ($approved_items | length),
             rejected_count: ($rejected_items | length),
-            unresolved_count: ($unresolved_items | length),
+            unresolved_count: ($genuinely_unresolved | length),
             added_official: ($add_shared_off | append $add_host_off | sort | uniq),
             removed_official: ($remove_shared_off | append $exclude_host_off | sort | uniq),
             added_aur: ($add_shared_aur | append $add_host_aur | sort | uniq),
@@ -1095,8 +1378,8 @@ export def apply-drift-draft [
             installed_local: (if $is_local_host { $all_to_install } else { [] }),
             rejected_official: $reject_off,
             rejected_aur: $reject_aur,
-            archived: ((($unresolved_items | length) == 0) and ($is_local_host or ($all_to_install | is-empty))),
-            habitica_completed: (if ((($unresolved_items | length) == 0) and ($is_local_host or ($all_to_install | is-empty)) and (not $skip_habitica)) {
+            archived: $will_archive,
+            habitica_completed: (if ($will_archive and (not $skip_habitica)) {
                 (complete-drift-habitica $parsed.date $draft_host --mock-todos $mock_habitica_todos --dry-run)
             } else {
                 null
@@ -1104,25 +1387,30 @@ export def apply-drift-draft [
         }
     }
 
-    # Write files
-    $updated_pkg_data | to json --indent 2 | save -f $pkg_file
-    $updated_rej_data | to json --indent 2 | save -f $rej_file
+    # Write manifest files only when content actually changed
+    if $pkg_changed {
+        $updated_pkg_data | to json --indent 2 | save -f $pkg_file
+    }
+    if $rej_changed {
+        $updated_rej_data | to json --indent 2 | save -f $rej_file
+    }
 
-    # If all items resolved, archive draft (only if local host, or no pending local installs)
+    # If no genuinely unresolved items remain, archive draft collision-safely
     mut archived = false
-    let has_pending_local_install = ((not $is_local_host) and ($all_to_install | is-not-empty))
-    if (($unresolved_items | length) == 0) and (not $has_pending_local_install) {
+    mut archive_path: any = null
+    if $will_archive {
         if not ($proc_dir | path exists) {
             mkdir $proc_dir
         }
         let raw_content = (open --raw $draft_path)
-        let updated_content = ($raw_content | str replace "implemented: false" "implemented: true")
+        let updated_content = ($raw_content | str replace --regex 'implemented:\s*false' 'implemented: true')
         let filename = ($draft_path | path basename)
-        let target_proc_path = $"($proc_dir)/($filename)"
+        let target_proc_path = (_resolve-archive-target $proc_dir $filename)
 
         $updated_content | save -f $target_proc_path
         rm -f $draft_path
         $archived = true
+        $archive_path = $target_proc_path
     }
 
     # Complete corresponding Habitica task upon successful archival
@@ -1134,24 +1422,37 @@ export def apply-drift-draft [
         }
     }
 
-    # Commit and push package_lists.json using ai git-push -G by default
+    # Commit and push ONLY managed manifest files when manifest actually changed
     mut commit_hash: any = null
-    if (not $no_push) {
-        let repo_dir = get-default-backups-dir
-        if ($pkg_file | str starts-with $repo_dir) and ([$repo_dir ".git"] | path join | path exists) {
-            try {
-                do {
-                    try {
-                        ai git-push -G
-                    } catch {
-                        ^git -C $repo_dir add -A conductor/
-                        ^git -C $repo_dir commit -m "feat(packages): apply approved drift updates"
-                        try { ^git -C $repo_dir push } catch {}
+    if $manifest_changed and (not $no_push) {
+        let target_repo = if ($repo_dir != null) { $repo_dir } else { get-default-backups-dir }
+        let repo_exp = ($target_repo | path expand)
+        let pkg_exp = ($pkg_file | path expand)
+        let rej_exp = ($rej_file | path expand)
+        let pkg_in_repo = (($pkg_exp == $repo_exp) or ($pkg_exp | str starts-with $"($repo_exp)/"))
+        let rej_in_repo = (($rej_exp == $repo_exp) or ($rej_exp | str starts-with $"($repo_exp)/"))
+        if ($pkg_in_repo or $rej_in_repo) and ([$repo_exp ".git"] | path join | path exists) {
+            mut files_to_stage = []
+            if $pkg_changed and ($pkg_exp | path exists) and $pkg_in_repo {
+                $files_to_stage = ($files_to_stage | append ($pkg_exp | path relative-to $repo_exp))
+            }
+            if $rej_changed and ($rej_exp | path exists) and $rej_in_repo {
+                $files_to_stage = ($files_to_stage | append ($rej_exp | path relative-to $repo_exp))
+            }
+            if ($files_to_stage | is-not-empty) {
+                try {
+                    ^git -C $repo_exp add -- ...$files_to_stage | complete | ignore
+                    let diff_check = (^git -C $repo_exp diff --cached --quiet -- ...$files_to_stage | complete)
+                    if $diff_check.exit_code != 0 {
+                        let commit_res = (^git -C $repo_exp commit --only -m "feat(packages): apply approved drift updates" -- ...$files_to_stage | complete)
+                        if $commit_res.exit_code == 0 {
+                            try { ^git -C $repo_exp push | complete | ignore } catch {}
+                            $commit_hash = (try { ^git -C $repo_exp log -1 --format="%h" | str trim } catch { null })
+                        }
                     }
+                } catch { |err|
+                    print $"Warning: git persistence failed: ($err)"
                 }
-                $commit_hash = (try { ^git -C $repo_dir log -1 --format="%h" | str trim } catch { null })
-            } catch { |err|
-                print $"Warning: git push failed: ($err)"
             }
         }
     }
@@ -1159,11 +1460,15 @@ export def apply-drift-draft [
     {
         processed: true,
         dry_run: false,
+        manifest_changed: $manifest_changed,
+        skipped_superseded: $skipped_superseded,
+        settled_count: ($settled_unresolved | length),
         draft_path: $draft_path,
+        archive_path: $archive_path,
         target_host: $draft_host,
         approved_count: ($approved_items | length),
         rejected_count: ($rejected_items | length),
-        unresolved_count: ($unresolved_items | length),
+        unresolved_count: ($genuinely_unresolved | length),
         added_official: ($add_shared_off | append $add_host_off | sort | uniq),
         removed_official: ($remove_shared_off | append $exclude_host_off | sort | uniq),
         added_aur: ($add_shared_aur | append $add_host_aur | sort | uniq),
@@ -1186,14 +1491,18 @@ export def apply-drift-draft [
 # Parameters:
 #   --drafts-dir: Override path to _drafts_drifts directory
 #   --dry-run: Simulate without file modifications
-#   --no-push: Skip executing ai git-push -G
+#   --no-push: Skip committing and pushing manifest changes
 # Example: process-all-drift-drafts
 export def process-all-drift-drafts [
     --drafts-dir: string
     --package-lists-path: string
     --rejected-drift-path: string
+    --base-packages-path: string
     --processed-dir: string
+    --repo-dir: string
     --target-host: string
+    --mock-standalone: list<string>
+    --standalone-dirs: list<string>
     --all-hosts
     --dry-run
     --no-push
@@ -1226,8 +1535,12 @@ export def process-all-drift-drafts [
         let r = (apply-drift-draft $f
             --package-lists-path $package_lists_path
             --rejected-drift-path $rejected_drift_path
+            --base-packages-path $base_packages_path
             --processed-dir $processed_dir
+            --repo-dir $repo_dir
             --target-host $current_host
+            --mock-standalone $mock_standalone
+            --standalone-dirs $standalone_dirs
             --dry-run=($dry_run)
             --no-push=($no_push)
             --skip-install=($skip_install)
@@ -1272,7 +1585,7 @@ export def log-drift-to-memory [
 #   --dry-run(-d): Preview operations without modifying disk, git, or Habitica
 #   --date: Override audit date (defaults to today YYYY-MM-DD)
 #   --force(-f): Force regenerate draft even if one exists for the current day
-#   --no-push: Skip git push via ai git-push -G after applying approved drafts
+#   --no-push: Skip scoped git commit and push after applying approved drafts
 #   --skip-apply: Skip processing existing drafts before auditing
 #   --skip-notify: Skip Habitica notification dispatch
 #   --skip-log: Skip updating AGENTS_MEMORY/log.log
@@ -1286,7 +1599,7 @@ export def cachyos-drift-auditor [
     --drafts-dir: string                   # Path to _drafts_drifts directory
     --processed-dir: string                # Path to processed_drafts directory
     --force(-f)                            # Force regenerate draft even if one exists for the current date
-    --no-push                              # Skip git push via ai git-push -G after applying approved drafts
+    --no-push                              # Skip scoped git commit and push after applying approved drafts
     --skip-apply                           # Skip processing existing drafts before auditing
     --skip-notify                          # Skip Habitica notification dispatch
     --skip-log                             # Skip updating AGENTS_MEMORY/log.log
@@ -1305,6 +1618,7 @@ export def cachyos-drift-auditor [
             --drafts-dir $drafts_dir
             --package-lists-path $package_lists_path
             --rejected-drift-path $rejected_drift_path
+            --base-packages-path $base_packages_path
             --processed-dir $processed_dir
             --target-host $host
             --dry-run=($dry_run)
@@ -1312,12 +1626,13 @@ export def cachyos-drift-auditor [
             --skip-install=($skip_install)
             --skip-habitica=($skip_notify)
         )
-        let resolved_count = ($applied_drafts | where processed and (($it.approved_count > 0) or ($it.rejected_count > 0)) | length)
+        let resolved_count = ($applied_drafts | where processed and (($it.approved_count > 0) or ($it.rejected_count > 0) or ($it.archived? | default false)) | length)
+        let changed_drafts = ($applied_drafts | where { |d| $d.manifest_changed? | default false })
         print-rich $"  [green]✓[/] Processed [bold]($applied_drafts | length)[/] existing draft files [bold]\(($resolved_count) resolved\)[/]."
 
-        if ($resolved_count > 0) and (not $dry_run) and (not $skip_log) {
-            let total_app = ($applied_drafts | get approved_count | math sum)
-            let total_rej = ($applied_drafts | get rejected_count | math sum)
+        if ($changed_drafts | is-not-empty) and (not $dry_run) and (not $skip_log) {
+            let total_app = ($changed_drafts | get approved_count | math sum)
+            let total_rej = ($changed_drafts | get rejected_count | math sum)
             log-drift-to-memory $"Applied approved package drift on ($host): ($total_app) approved packages merged into Backups/linux, ($total_rej) rejected packages suppressed."
         }
     }
@@ -1369,12 +1684,13 @@ export def cachyos-drift-auditor [
 
         if not $skip_notify {
             print-rich "[cyan]── Step 4: Dispatching Habitica notification ──[/]"
-            $notif_res = (notify-drift-habitica $draft_res $audit_res --dry-run=($dry_run))
+            let notify_audit = ($draft_res.effective_audit_res? | default $audit_res)
+            $notif_res = (notify-drift-habitica $draft_res $notify_audit --dry-run=($dry_run))
             let n_msg = ($notif_res.message? | default "Habitica notification dispatched.")
             print-rich $"  [green]✓[/] ($n_msg)"
         }
 
-        if (not $dry_run) and (not $skip_log) {
+        if (not $dry_run) and (not $skip_log) and ($draft_res.created? | default false) {
             log-drift-to-memory $"Audited ($host): ($counts.total_drift) drifted packages detected; review draft created at ($draft_res.path)."
         }
     } else {
