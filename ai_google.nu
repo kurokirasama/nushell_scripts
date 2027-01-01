@@ -1672,7 +1672,7 @@ export def "ai web_search-multi" [
   }
 
   let web_content_list = $queries | par-each {|q|
-    if $verbose { print (echo-g $"Searching: ($q)") }
+    print (echo-g $"Searching: ($q)")
     let raw_res = try {
       web_search $q -n $web_results -m --verbose (if $verbose { true } else { false }) -e $web_engine
     } catch {|e|
