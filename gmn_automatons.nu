@@ -258,9 +258,9 @@ export def --env "opn cron" [
 
   let opn_bin = $env.HOME | path join .opencode bin opencode
   let opn_cmd = if ($actual_model | is-not-empty) {
-    [$opn_bin run --model $actual_model --dangerously-skip-permissions $prompt]
+    [$opn_bin run --model $actual_model --auto $prompt]
   } else {
-    [$opn_bin run --dangerously-skip-permissions $prompt]
+    [$opn_bin run --auto $prompt]
   }
 
   let output = ^$opn_cmd.0 ...($opn_cmd | skip 1) | complete

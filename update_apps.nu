@@ -2958,64 +2958,48 @@ export def "apps-update omarchy" [--dry-run]: nothing -> any {
   } catch {|e| print (echo-r $"Omarchy update failed: ($e.msg)")}
 }
 
-# Pinned OpenCode 1.x version. Upstream /install now serves v2; install explicitly from npm.
-export def opencode-pinned-version []: nothing -> string {
-  "1.19.6"
-}
-
-export def opencode-npm-package [arch: string]: nothing -> string {
-  match ($arch | str trim | str lowercase) {
-    "x86_64" | "amd64" => "opencode-linux-x64"
-    "aarch64" | "arm64" => "opencode-linux-arm64"
-    _ => { error make {msg: $"Unsupported architecture for OpenCode pinned install: ($arch)"} }
-  }
-}
-
-export def opencode-version-allowed [version: string]: nothing -> bool {
-  let normalized = ($version | str trim | str replace --regex '^v' '')
-  ($normalized =~ '^1\.19\.\d+$')
-}
-
-#update open-code (pinned; reject v2)
+# Install or update OpenCode to v2 via the official v2 installer.
 export def "apps-update open-code" [] {
-  let pinned_version = (opencode-pinned-version)
   let old_version = try { (^opencode --version | str trim) } catch { "not installed" }
   print $"Current OpenCode version: ($old_version)"
-  print $"Updating OpenCode to pinned version ($pinned_version)..."
+  print "Updating OpenCode to v2 via https://opencode.ai/v2/install ..."
 
-  let arch = (^uname -m | str trim)
-  let pkg = (opencode-npm-package $arch)
-  let tarball_url = $"https://registry.npmjs.org/($pkg)/-/($pkg)-($pinned_version).tgz"
-  let work_dir = (^mktemp -d | str trim)
-
-  try {
-    let archive = ($work_dir | path join $"($pkg)-($pinned_version).tgz")
-    let download = (do { ^curl -fsSL -o $archive $tarball_url } | complete)
-    if $download.exit_code != 0 {
-      error make {msg: $"Failed to download OpenCode ($pinned_version): ($download.stderr)"}
-    }
-    let extract = (do { ^tar -xzf $archive -C $work_dir "package/bin/opencode" } | complete)
-    if $extract.exit_code != 0 {
-      error make {msg: $"Failed to extract OpenCode ($pinned_version): ($extract.stderr)"}
-    }
-    let source = ($work_dir | path join "package" "bin" "opencode")
-    let destination = ("~/.opencode/bin/opencode" | path expand)
-    mkdir ($destination | path dirname)
-    let installed = (do { ^install -m 0755 $source $destination } | complete)
-    if $installed.exit_code != 0 {
-      error make {msg: $"Failed to install OpenCode binary: ($installed.stderr)"}
-    }
-    rm -f ("~/.opencode/bin/opencode2" | path expand)
-  } catch {|e|
-    try { rm -rf $work_dir } catch {}
-    error make {msg: $"OpenCode pinned install failed: ($e.msg)"}
+  let node_check = try {
+    do { ^node -e 'const [a,b]=process.versions.node.split(".").map(Number); if(a<24||(a===24&&b<15)){process.exit(1)}' } | complete
+  } catch { { exit_code: 1 } }
+  if $node_check.exit_code != 0 {
+    error make {msg: "Node >=24.15.0 is required for the OpenCode v2 context-mode plugin"}
   }
-  try { rm -rf $work_dir } catch {}
 
-  let new_version = try { (^opencode --version | str trim) } catch { "install failed" }
+  let install_res = try {
+    do { ^bash -c "curl -fsSL https://opencode.ai/v2/install | bash" } | complete
+  } catch {|e|
+    error make {msg: $"OpenCode v2 install failed: ($e.msg)"}
+  }
+  if $install_res.exit_code != 0 {
+    error make {msg: $"OpenCode v2 installation failed: ($install_res.stderr)"}
+  }
+
+  let bin = if ("~/.opencode/bin/opencode" | path expand | path exists) {
+    ("~/.opencode/bin/opencode" | path expand)
+  } else {
+    "opencode"
+  }
+  let new_version = try { (^$bin --version | str trim) } catch { "install failed" }
   print $"New OpenCode version: ($new_version)"
-  if not (opencode-version-allowed $new_version) {
-    error make {msg: $"OpenCode version ($new_version) is not an allowed 1.19.x pin (expected ($pinned_version))"}
+  if not (($new_version =~ '^(?i)opencode v2\.') or ($new_version =~ '^(?i)2\.')) {
+    error make {msg: $"Unexpected OpenCode version after v2 install: ($new_version)"}
+  }
+  let user_bin = ("~/.local/bin/opencode" | path expand)
+  let target_bin = ("~/.opencode/bin/opencode" | path expand)
+  let kind = (try { $user_bin | path type } catch { "" })
+  if ($kind == "symlink") {
+    let current_target = (try { ^readlink -f $user_bin | str trim } catch { "" })
+    if $current_target != $target_bin {
+      try { rm -f $user_bin; ln -s $target_bin $user_bin } catch {}
+    }
+  } else if not ($user_bin | path exists) {
+    try { mkdir ($user_bin | path dirname); ln -s $target_bin $user_bin } catch {}
   }
 }
 #update rtk (AI orchestrator)
@@ -3877,10 +3861,10 @@ export def "apps-update context-mode" [] {
   let opencode_config = "~/.config/opencode/opencode.json" | path expand
   if ($opencode_config | path exists) {
     let config = open $opencode_config
-    let plugins = $config | get -o plugin | default []
+    let plugins = $config | get -o plugins | default []
     if not ("context-mode" in $plugins) {
       let updated_plugins = $plugins | append "context-mode"
-      $config | upsert plugin $updated_plugins | save -f $opencode_config
+      $config | upsert plugins $updated_plugins | save -f $opencode_config
       print "context-mode plugin registered in ~/.config/opencode/opencode.json"
     }
   }
@@ -4142,7 +4126,16 @@ export def patch-matlab-mcp-live-configs [
 						null
 					}
 				} else {
-					if ($data | get -o mcp.matlab.command | is-not-empty) {
+					if ($data | get -o mcp.servers.matlab.command | is-not-empty) {
+						let old_cmd = ($data | get mcp.servers.matlab.command)
+						let new_cmd = (normalize-matlab-mcp-args $old_cmd $matlab_root)
+						if $new_cmd != $old_cmd {
+							$data | update mcp.servers.matlab.command $new_cmd | collect | save --force $t.path
+							{ path: $t.path, status: "updated" }
+						} else {
+							{ path: $t.path, status: "unchanged" }
+						}
+					} else if ($data | get -o mcp.matlab.command | is-not-empty) {
 						let old_cmd = ($data | get mcp.matlab.command)
 						let new_cmd = (normalize-matlab-mcp-args $old_cmd $matlab_root)
 						if $new_cmd != $old_cmd {
@@ -4367,11 +4360,18 @@ export def "apps-update matlab-agentic-toolkit" [
 				$mcp_summary = ($mcp_summary | append {file: $row.file, status: "✓ Added matlab MCP entry"})
 			}
 		} else {
-			# opencode format: { mcp: { matlab: { type: "local", command: ["<bin>", "--matlab-root", "<root>", ...], enabled: true } } }
-			if ($data | get -o mcp.matlab | is-not-empty) {
-				let old_cmd = ($data | get mcp.matlab.command)
+			# opencode canonical format: mcp.servers.matlab (legacy flat mcp.matlab fallback)
+			let mcp_cols = ($data | get -o mcp | default {} | columns)
+			let nested = (($mcp_cols | is-empty) or ("servers" in $mcp_cols))
+			let existing = if $nested { $data | get -o mcp.servers.matlab } else { $data | get -o mcp.matlab }
+			if ($existing | is-not-empty) {
+				let old_cmd = ($existing | get -o command | default [])
 				let final_cmd = (normalize-matlab-mcp-args $old_cmd $active_root)
-				$data | update mcp.matlab.command $final_cmd | collect | save --force $file_path
+				if $nested {
+					$data | update mcp.servers.matlab.command $final_cmd | collect | save --force $file_path
+				} else {
+					$data | update mcp.matlab.command $final_cmd | collect | save --force $file_path
+				}
 				$mcp_summary = ($mcp_summary | append {file: $row.file, status: "✓ Updated (startup=false, telemetry disabled)"})
 			} else {
 				# Add fresh entry
@@ -4388,7 +4388,11 @@ export def "apps-update matlab-agentic-toolkit" [
 					]
 					enabled: true
 				}
-				$data | upsert mcp.matlab $new_entry | save --force $file_path
+				if $nested {
+					$data | upsert mcp.servers.matlab $new_entry | save --force $file_path
+				} else {
+					$data | upsert mcp.matlab $new_entry | save --force $file_path
+				}
 				$mcp_summary = ($mcp_summary | append {file: $row.file, status: "✓ Added matlab MCP entry"})
 			}
 		}
@@ -5019,10 +5023,10 @@ export def "apps-update ponytail" [] {
     print (echo-g "Registering Ponytail in OpenCode config...")
     try {
       let config = open $opencode_config
-      let plugins = $config | get -o plugin | default []
+      let plugins = $config | get -o plugins | default []
       if not ("@dietrichgebert/ponytail" in $plugins) {
         let updated_plugins = $plugins | append "@dietrichgebert/ponytail"
-        $config | upsert plugin $updated_plugins | save -f $opencode_config
+        $config | upsert plugins $updated_plugins | save -f $opencode_config
         print (echo-g "Ponytail registered in ~/.config/opencode/opencode.json")
       } else {
         print (echo-g "Ponytail already registered in OpenCode config.")

@@ -1893,14 +1893,9 @@ export def "opn restore" [--os: string = ""] {
   mkdir $opencode_dir
 
   if ($settings_src | path exists) {
-    if $target_os == "cachyos" {
-      cp -f $settings_src ($opencode_dir | path join "opencode.json")
-      try { rm -f ($opencode_dir | path join "config.json") } catch {}
-      print (echo-g "✓ Restored OpenCode settings to opencode.json (CachyOS format)")
-    } else {
-      cp -f $settings_src ($opencode_dir | path join "config.json")
-      print (echo-g "✓ Restored OpenCode settings to config.json (Ubuntu format)")
-    }
+    cp -f $settings_src ($opencode_dir | path join "opencode.json")
+    try { rm -f ($opencode_dir | path join "config.json") } catch {}
+    print (echo-g $"✓ Restored OpenCode settings to opencode.json {target_os} format")
   }
 
   let archive = ($backup_dir | path join "opencode_config.7z")
@@ -1908,12 +1903,10 @@ export def "opn restore" [--os: string = ""] {
     try { 7z x $archive -o($env.HOME | path join ".config") -y } catch {}
   }
 
-  if $target_os == "cachyos" {
-    let user_opencode = ("~/.opencode/bin/opencode" | path expand)
-    if ($user_opencode | path exists) {
-      mkdir ($env.HOME | path join ".local" "bin")
-      try { ln -sf $user_opencode ("~/.local/bin/opencode" | path expand) } catch {}
-    }
+  let user_opencode = ("~/.opencode/bin/opencode" | path expand)
+  if ($user_opencode | path exists) {
+    mkdir ($env.HOME | path join ".local" "bin")
+    try { ln -sf $user_opencode ("~/.local/bin/opencode" | path expand) } catch {}
   }
 
   try {
