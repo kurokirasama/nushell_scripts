@@ -1101,13 +1101,810 @@ def run-ubuntu-workflow [old: bool, dry_run: bool] {
   run-with-dry-run "sudo apt autoremove -y" $dry_run
 }
 
+def get-cachyos-backups-dir [override: string = ""]: nothing -> string {
+  if ($override | is-not-empty) {
+    return ($override | path expand)
+  }
+  let env_backups = try { $env.MY_ENV_VARS.linux_backup } catch { null }
+  ($env_backups | default "~/Yandex.Disk/Backups/linux") | path expand
+}
+
+# Built-in fallback manifest mirroring Backups/linux/conductor/cachyos_prune_manifest.json.
+export def cachyos-default-prune-manifest []: nothing -> record {
+  {
+    schema_version: 1
+    bloat_packages: [
+      "cachyos-gaming-applications"
+      "heroic-games-launcher"
+      "goverlay"
+      "moonlight-qt"
+      "gamescope"
+      "hypnotix"
+      "klavaro"
+      "alacritty"
+      "foot"
+      "kdenlive"
+      "cachyos-hello"
+      "cachyos-packageinstaller"
+      "shelly"
+      "tensaku"
+      "micro"
+      "cachyos-micro-settings"
+      "glade"
+      "gtkdatabox"
+      "cachyos-zsh-config"
+      "vim"
+      "vim-runtime"
+      "omarchy-nvim"
+      "neovim"
+      "pinta"
+      "drawing"
+      "signal-desktop"
+      "obs-studio"
+      "meld"
+      "xournalpp"
+      "zoom"
+      "waybar"
+      "rofi"
+      "eww"
+      "evince"
+      "sushi"
+      "mcomix"
+      "herdr"
+    ]
+    webapp_exec_patterns: [
+      "Exec=omarchy-launch-webapp"
+      "Exec=omarchy-webapp-handler"
+    ]
+    webapp_allowlist: []
+    ghost_desktops: [
+      "Basecamp.desktop"
+      "Discord.desktop"
+      "Google Contacts.desktop"
+      "Google Maps.desktop"
+      "Google Messages.desktop"
+      "Google Photos.desktop"
+      "HEY.desktop"
+      "WhatsApp.desktop"
+      "X.desktop"
+      "YouTube.desktop"
+      "Zoom.desktop"
+      "jupyter-nbclassic.desktop"
+      "Alacritty.desktop"
+      "foot.desktop"
+      "Herdr.desktop"
+    ]
+    autostart_files: [
+      "cachyos-hello.desktop"
+      "Yandex.Disk.desktop"
+      "Yandex.Disk.desktop.bak"
+      "ghostty.desktop"
+      "obsidian.desktop"
+      "jdownloader.desktop"
+    ]
+    fallback_nodisplay_desktops: [
+      "/usr/share/applications/kitty.desktop"
+      "/usr/share/applications/kitty-open.desktop"
+      "/usr/share/applications/org.gnome.Calculator.desktop"
+      "/usr/share/applications/org.gnome.TextEditor.desktop"
+      "/usr/share/applications/dev.lemmy.swash.desktop"
+      "/usr/share/applications/com.interversehq.qView.desktop"
+    ]
+    mailto_hijack_handlers: [
+      "HEY.desktop"
+    ]
+  }
+}
+
+# Load the shared CachyOS prune manifest from Backups/linux, falling back cleanly if missing or invalid.
+export def load-cachyos-prune-manifest [
+  --manifest-path: string = "" # Optional explicit path to cachyos_prune_manifest.json
+  --backups-dir: string = "" # Optional override for Backups/linux directory
+]: nothing -> record {
+  let defaults = cachyos-default-prune-manifest
+  let required_keys = [
+    "bloat_packages"
+    "webapp_exec_patterns"
+    "webapp_allowlist"
+    "ghost_desktops"
+    "autostart_files"
+    "fallback_nodisplay_desktops"
+    "mailto_hijack_handlers"
+  ]
+  let resolved_path = if ($manifest_path | is-not-empty) {
+    $manifest_path | path expand
+  } else {
+    get-cachyos-backups-dir $backups_dir | path join "conductor" "cachyos_prune_manifest.json"
+  }
+
+  if not ($resolved_path | path exists) {
+    print (echo-y $"Warning: CachyOS prune manifest not found at ($resolved_path); using built-in defaults")
+    return ($defaults | upsert manifest_source "fallback" | upsert manifest_path $resolved_path)
+  }
+
+  let parsed = try {
+    open $resolved_path
+  } catch { |err|
+    print (echo-y $"Warning: Failed to parse CachyOS prune manifest ($resolved_path): ($err.msg); using built-in defaults")
+    return ($defaults | upsert manifest_source "fallback" | upsert manifest_path $resolved_path)
+  }
+
+  if not (($parsed | describe) | str starts-with "record") {
+    print (echo-y $"Warning: Invalid CachyOS prune manifest format at ($resolved_path); using built-in defaults")
+    return ($defaults | upsert manifest_source "fallback" | upsert manifest_path $resolved_path)
+  }
+
+  let parsed_cols = $parsed | columns
+  for key in $required_keys {
+    if not ($key in $parsed_cols) {
+      print (echo-y $"Warning: CachyOS prune manifest missing required key '($key)' at ($resolved_path); using built-in defaults")
+      return ($defaults | upsert manifest_source "fallback" | upsert manifest_path $resolved_path)
+    }
+    let val_type = $parsed | get $key | describe
+    if not (($val_type | str starts-with "list") or ($val_type == "table")) {
+      print (echo-y $"Warning: CachyOS prune manifest key '($key)' must be a list at ($resolved_path); using built-in defaults")
+      return ($defaults | upsert manifest_source "fallback" | upsert manifest_path $resolved_path)
+    }
+  }
+
+  $parsed | upsert manifest_source "file" | upsert manifest_path $resolved_path
+}
+
+# Normalize an Omarchy web app display name into its hicolor icon slug.
+export def omarchy-webapp-icon-slug [app_name: string]: nothing -> string {
+  $app_name
+  | str lowercase
+  | str replace --all --regex '[^a-z0-9]+' '-'
+  | str replace --regex '^-+' ''
+  | str replace --regex '-+$' ''
+}
+
+# Scan an applications directory for Omarchy web app .desktop files matching exec patterns,
+# excluding entries present in the case-insensitive allowlist (filename or stem).
+export def find-omarchy-webapps [
+  app_dir: string # Path to ~/.local/share/applications
+  exec_patterns: list<string> # Substrings identifying Omarchy web app Exec= lines
+  allowlist: list<string> # Allowed .desktop filenames or app stems
+  home_dir: string # Home directory used to compute companion icon paths
+]: nothing -> list<record> {
+  if not ($app_dir | path exists) {
+    return []
+  }
+
+  let allow_lower = $allowlist | each { |item| $item | str trim | str lowercase }
+  let hicolor_dir = $home_dir | path join ".local" "share" "icons" "hicolor" "256x256" "apps"
+  let old_icon_dir = $home_dir | path join ".local" "share" "applications" "icons"
+
+  let desktop_files = try {
+    ls --full-paths $app_dir
+    | where type == file
+    | where { |f| ($f.name | path basename | str ends-with ".desktop") }
+    | sort-by name
+  } catch {
+    []
+  }
+
+  mut matched = []
+  for entry in $desktop_files {
+    let fname = $entry.name | path basename
+    let app_name = $fname | str replace --regex '\.desktop$' ''
+    let fname_lower = $fname | str lowercase
+    let name_lower = $app_name | str lowercase
+    if ($fname_lower in $allow_lower) or ($name_lower in $allow_lower) {
+      continue
+    }
+
+    let content = try { open --raw $entry.name } catch { continue }
+    let is_webapp = $content
+      | lines
+      | any { |line|
+          ($line | str starts-with "Exec=") and ($exec_patterns | any { |pat| $line | str contains $pat })
+        }
+
+    if $is_webapp {
+      let slug = omarchy-webapp-icon-slug $app_name
+      let icon_paths = [
+        ($hicolor_dir | path join $"($slug).png")
+        ($hicolor_dir | path join $"($app_name).png")
+        ($old_icon_dir | path join $"($app_name).png")
+      ] | uniq
+      $matched = ($matched | append {
+        path: $entry.name
+        filename: $fname
+        app_name: $app_name
+        slug: $slug
+        icon_paths: $icon_paths
+      })
+    }
+  }
+
+  $matched
+}
+
+# Remove hijack handlers (e.g. HEY.desktop) from x-scheme-handler/mailto lines in mimeapps.list
+# while leaving legitimate handlers and all other lines/sections untouched.
+export def clean-mimeapps-mailto-hijack [
+  mimeapps_path: string # Path to ~/.config/mimeapps.list
+  hijack_handlers: list<string> # Handler .desktop names to strip from mailto
+  --dry-run # Report intended change without mutating mimeapps.list
+]: nothing -> record {
+  if (not ($mimeapps_path | path exists)) or ($hijack_handlers | is-empty) {
+    return {
+      changed: false
+      removed_handlers: []
+      dry_run: $dry_run
+    }
+  }
+
+  let raw = try {
+    open --raw $mimeapps_path
+  } catch { |err|
+    print (echo-y $"Warning: Could not read ($mimeapps_path): ($err.msg)")
+    return {
+      changed: false
+      removed_handlers: []
+      dry_run: $dry_run
+    }
+  }
+
+  let has_trailing_nl = $raw | str ends-with "\n"
+  mut changed = false
+  mut removed_handlers = []
+  mut new_lines = []
+
+  for line in ($raw | lines) {
+    if ($line | str starts-with "x-scheme-handler/mailto=") {
+      let rhs = $line | str substring ("x-scheme-handler/mailto=" | str length)..
+      let parts = $rhs | split row ";" | str trim | where $it != ""
+      let bad = $parts | where { |p| $p in $hijack_handlers }
+      if ($bad | is-not-empty) {
+        $changed = true
+        $removed_handlers = ($removed_handlers | append $bad | uniq)
+        let kept = $parts | where { |p| not ($p in $hijack_handlers) }
+        if ($kept | is-not-empty) {
+          $new_lines = ($new_lines | append $"x-scheme-handler/mailto=($kept | str join ';');")
+        }
+      } else {
+        $new_lines = ($new_lines | append $line)
+      }
+    } else {
+      $new_lines = ($new_lines | append $line)
+    }
+  }
+
+  if $changed and (not $dry_run) {
+    let joined = $new_lines | collect | str join "\n"
+    let final_text = if $has_trailing_nl and ($joined | is-not-empty) {
+      $"($joined)\n"
+    } else {
+      $joined
+    }
+    try {
+      $final_text | save --force $mimeapps_path
+    } catch { |err|
+      print (echo-y $"Warning: Failed updating ($mimeapps_path): ($err.msg)")
+      return {
+        changed: false
+        removed_handlers: []
+        dry_run: $dry_run
+      }
+    }
+  }
+
+  {
+    changed: $changed
+    removed_handlers: $removed_handlers
+    dry_run: $dry_run
+  }
+}
+
+def is-safe-desktop-basename [fname: string]: nothing -> bool {
+  (not ($fname in ["" "." ".."])) and (not ($fname | str contains "/")) and (not ($fname | str contains "\\")) and (($fname | path basename) == $fname)
+}
+
+# Check whether a .desktop entry sets NoDisplay=true (and not NoDisplay=false) inside [Desktop Entry].
+export def desktop-entry-has-nodisplay [content: string]: nothing -> bool {
+  mut in_entry = false
+  mut has_true = false
+  mut has_false = false
+  for line in ($content | lines) {
+    if ($line =~ '^\[Desktop Entry\]\s*$') {
+      $in_entry = true
+    } else if ($line =~ '^\[.*\]\s*$') {
+      $in_entry = false
+    } else if $in_entry {
+      if ($line =~ '^NoDisplay=true\s*$') {
+        $has_true = true
+      } else if ($line =~ '^NoDisplay=false\s*$') {
+        $has_false = true
+      }
+    }
+  }
+  $has_true and (not $has_false)
+}
+
+# Return .desktop content with NoDisplay=true placed inside [Desktop Entry] (preserving action sections).
+export def inject-desktop-entry-nodisplay [content: string]: nothing -> string {
+  mut in_entry = false
+  mut inserted = false
+  mut out = []
+  for line in ($content | lines) {
+    if ($line =~ '^\[Desktop Entry\]\s*$') {
+      $in_entry = true
+      $out = ($out | append $line)
+      if not $inserted {
+        $out = ($out | append "NoDisplay=true")
+        $inserted = true
+      }
+    } else if ($line =~ '^\[.*\]\s*$') {
+      $in_entry = false
+      $out = ($out | append $line)
+    } else if $in_entry and ($line =~ '^NoDisplay=') {
+      continue
+    } else {
+      $out = ($out | append $line)
+    }
+  }
+  if not $inserted {
+    $out = ($out | append "NoDisplay=true")
+  }
+  let joined = $out | collect | str join "\n"
+  $"($joined)\n"
+}
+
+# Prune Omarchy web apps (+ icons), explicit ghost .desktop files, stale autostart files,
+# enforce NoDisplay=true fallback overrides idempotently, and clear HEY.desktop mailto hijack.
+export def prune-cachyos-desktops [
+  manifest: record # Loaded CachyOS prune manifest
+  --home: string = "" # Override $env.HOME for sandboxed testing
+  --system-app-dir: string = "" # Override /usr/share/applications for sandboxed testing
+  --dry-run # Report actions without mutating filesystem or desktop DB
+  --skip-desktop-db # Skip invoking update-desktop-database
+]: nothing -> record {
+  let home_dir = if ($home | is-not-empty) { $home | path expand } else { $env.HOME }
+  let app_dir = $home_dir | path join ".local" "share" "applications"
+  let autostart_dir = $home_dir | path join ".config" "autostart"
+  let mimeapps_path = $home_dir | path join ".config" "mimeapps.list"
+  let allow_lower = $manifest.webapp_allowlist | each { |item| $item | str trim | str lowercase }
+
+  let webapps_found = find-omarchy-webapps $app_dir $manifest.webapp_exec_patterns $manifest.webapp_allowlist $home_dir
+  let webapp_names = $webapps_found | get filename
+  mut removed_icons = []
+
+  for app in $webapps_found {
+    if $dry_run {
+      print $"[DRY-RUN] Would remove Omarchy web app: ($app.filename)"
+    } else {
+      try { rm --force $app.path } catch { |err| print (echo-y $"Warning: Failed removing ($app.path): ($err.msg)") }
+    }
+    for icon_path in $app.icon_paths {
+      if ($icon_path | path exists) and (not ($icon_path in $removed_icons)) {
+        $removed_icons = ($removed_icons | append $icon_path)
+        if $dry_run {
+          print $"[DRY-RUN] Would remove web app icon: ($icon_path)"
+        } else {
+          try { rm --force $icon_path } catch { |err| print (echo-y $"Warning: Failed removing ($icon_path): ($err.msg)") }
+        }
+      }
+    }
+  }
+
+  mut ghost_removed = []
+  for fname in $manifest.ghost_desktops {
+    if not (is-safe-desktop-basename $fname) {
+      print (echo-y $"Warning: Skipping unsafe ghost_desktops entry '($fname)'")
+      continue
+    }
+    let stem = $fname | str replace --regex '\.desktop$' ''
+    if (($fname | str lowercase) in $allow_lower) or (($stem | str lowercase) in $allow_lower) {
+      continue
+    }
+    if $fname in $webapp_names {
+      continue
+    }
+    let target = $app_dir | path join $fname
+    if ($target | path exists) {
+      $ghost_removed = ($ghost_removed | append $fname)
+      if $dry_run {
+        print $"[DRY-RUN] Would remove ghost desktop launcher: ($fname)"
+      } else {
+        try { rm --force $target } catch { |err| print (echo-y $"Warning: Failed removing ($target): ($err.msg)") }
+      }
+    }
+  }
+
+  mut autostart_removed = []
+  for fname in $manifest.autostart_files {
+    if not (is-safe-desktop-basename $fname) {
+      print (echo-y $"Warning: Skipping unsafe autostart_files entry '($fname)'")
+      continue
+    }
+    let target = $autostart_dir | path join $fname
+    if ($target | path exists) {
+      $autostart_removed = ($autostart_removed | append $fname)
+      if $dry_run {
+        print $"[DRY-RUN] Would remove stale autostart file: ($fname)"
+      } else {
+        try { rm --force $target } catch { |err| print (echo-y $"Warning: Failed removing ($target): ($err.msg)") }
+      }
+    }
+  }
+
+  mut nodisplay_updated = []
+  for orig_entry in $manifest.fallback_nodisplay_desktops {
+    let fname = $orig_entry | path basename
+    let orig = if ($system_app_dir | is-not-empty) {
+      $system_app_dir | path join $fname
+    } else {
+      $orig_entry
+    }
+    if not ($orig | path exists) {
+      continue
+    }
+    let dest = $app_dir | path join $fname
+    let already_compliant = if ($dest | path exists) {
+      let dest_raw = try { open --raw $dest } catch { "" }
+      desktop-entry-has-nodisplay $dest_raw
+    } else {
+      false
+    }
+    if $already_compliant {
+      continue
+    }
+    $nodisplay_updated = ($nodisplay_updated | append $fname)
+    if $dry_run {
+      print $"[DRY-RUN] Would enforce NoDisplay=true override: ($fname)"
+    } else {
+      try {
+        mkdir $app_dir
+        let updated = inject-desktop-entry-nodisplay (open --raw $orig)
+        $updated | save --force $dest
+      } catch { |err|
+        print (echo-y $"Warning: Failed writing NoDisplay=true override for ($fname): ($err.msg)")
+      }
+    }
+  }
+
+  let mailto_res = clean-mimeapps-mailto-hijack $mimeapps_path $manifest.mailto_hijack_handlers --dry-run=$dry_run
+  if $mailto_res.changed and $dry_run {
+    print $"[DRY-RUN] Would clear mailto hijack handlers from mimeapps.list: ($mailto_res.removed_handlers | str join ', ')"
+  }
+
+  let app_dir_mutated = (
+    ($webapp_names | is-not-empty)
+    or ($removed_icons | is-not-empty)
+    or ($ghost_removed | is-not-empty)
+    or ($nodisplay_updated | is-not-empty)
+  )
+  mut desktop_db_refreshed = false
+  if $app_dir_mutated and (not $dry_run) and (not $skip_desktop_db) and (which update-desktop-database | is-not-empty) {
+    let db_res = try { ^update-desktop-database $app_dir | complete } catch { { exit_code: 1, stdout: "", stderr: "" } }
+    $desktop_db_refreshed = ($db_res.exit_code == 0)
+  }
+
+  {
+    dry_run: $dry_run
+    webapps: $webapp_names
+    webapp_icons: $removed_icons
+    ghost_desktops: $ghost_removed
+    autostart_files: $autostart_removed
+    nodisplay_overrides: $nodisplay_updated
+    mailto_cleaned: $mailto_res.changed
+    mailto_removed_handlers: $mailto_res.removed_handlers
+    desktop_db_refreshed: $desktop_db_refreshed
+  }
+}
+
+# Re-check installed pacman packages against manifest bloat_packages and remove matches,
+# falling back from bulk removal to per-package removal without aborting supgrade.
+export def prune-cachyos-bloat-packages [
+  bloat_packages: list<string> # Package names to prune if installed
+  --installed-packages: any = null # Optional injected installed package list (for testing)
+  --pacman-runner: any = null # Optional closure {|pkgs| {exit_code, stdout, stderr}} (for testing)
+  --dry-run # Preview matching bloat packages without invoking pacman
+]: nothing -> record {
+  let installed = if $installed_packages != null {
+    $installed_packages
+  } else if (which pacman | is-not-empty) {
+    let q_res = try { ^pacman -Qq | complete } catch { { exit_code: 1, stdout: "", stderr: "" } }
+    if $q_res.exit_code == 0 {
+      $q_res.stdout | lines | str trim | where $it != ""
+    } else {
+      []
+    }
+  } else {
+    []
+  }
+
+  let targets = $bloat_packages | where { |pkg| $pkg in $installed } | uniq
+  if ($targets | is-empty) {
+    return {
+      dry_run: $dry_run
+      detected: []
+      would_remove: []
+      removed: []
+      failed: []
+    }
+  }
+
+  if $dry_run {
+    print $"[DRY-RUN] Would remove bloat packages: sudo pacman -Rns --noconfirm ($targets | str join ' ')"
+    return {
+      dry_run: true
+      detected: $targets
+      would_remove: $targets
+      removed: []
+      failed: []
+    }
+  }
+
+  let exec_pacman = { |pkgs|
+    try {
+      if $pacman_runner != null {
+        do $pacman_runner $pkgs
+      } else {
+        ^sudo pacman -Rns --noconfirm ...$pkgs | complete
+      }
+    } catch { |err|
+      { exit_code: 1, stdout: "", stderr: ($err.msg | default "pacman runner error") }
+    }
+  }
+
+  let bulk_res = do $exec_pacman $targets
+  if ($bulk_res.exit_code? | default 1) == 0 {
+    print (echo-g $"✓ Pruned bloat packages: ($targets | str join ', ')")
+    return {
+      dry_run: false
+      detected: $targets
+      would_remove: []
+      removed: $targets
+      failed: []
+    }
+  }
+
+  print (echo-y "Warning: Bulk bloat package removal failed; retrying per-package...")
+  mut removed = []
+  mut failed = []
+  for pkg in $targets {
+    let pkg_res = do $exec_pacman [$pkg]
+    if ($pkg_res.exit_code? | default 1) == 0 {
+      $removed = ($removed | append $pkg)
+    } else {
+      $failed = ($failed | append $pkg)
+      let reason = ($pkg_res.stderr? | default "" | str trim)
+      print (echo-y $"Warning: Could not remove bloat package '($pkg)': ($reason)")
+    }
+  }
+
+  {
+    dry_run: false
+    detected: $targets
+    would_remove: []
+    removed: $removed
+    failed: $failed
+  }
+}
+
+# Re-enforce Omarchy mise agent cleanup and opn default launcher in an isolated Nushell subshell.
+export def prune-cachyos-omarchy-agents [
+  --home: string = "" # Override $env.HOME for sandboxed testing
+  --backups-dir: string = "" # Override Backups/linux path
+  --omarchy-share: string = "" # Override ~/.local/share/omarchy path
+  --dry-run # Preview agent cleanup without mutating files or mise
+  --skip-mise-cli # Forward --skip-mise-cli to cleanup-unwanted-omarchy-agents
+  --skip-system-symlink # Skip touching /usr/local/bin/omarchy-agent-opn symlink
+]: nothing -> record {
+  let home_dir = if ($home | is-not-empty) { $home | path expand } else { $env.HOME }
+  let resolved_backups = get-cachyos-backups-dir $backups_dir
+  let helper_script = $resolved_backups | path join "scripts" "omarchy_agent_cleanup.nu"
+
+  if not ($helper_script | path exists) {
+    print (echo-y $"Warning: Omarchy agent cleanup helper not found at ($helper_script); skipping")
+    return {
+      status: "skipped_missing_helper"
+      dry_run: $dry_run
+      helper_path: $helper_script
+      mise_sh_cleaned: false
+      opn_launcher_deployed: false
+      cleanup_result: null
+      error: null
+    }
+  }
+
+  let share_dir = if ($omarchy_share | is-not-empty) {
+    $omarchy_share | path expand
+  } else {
+    $home_dir | path join ".local" "share" "omarchy"
+  }
+
+  let dry_flag = if $dry_run { " --dry-run" } else { "" }
+  let mise_flag = if $skip_mise_cli { " --skip-mise-cli" } else { "" }
+  let helper_lit = $helper_script | to json
+  let home_lit = $home_dir | to json
+  let share_lit = $share_dir | to json
+  let dry_lit = $dry_run | to json
+
+  let sub_cmd = (
+    "use " + $helper_lit + " *; "
+    + "let home_dir = " + $home_lit + "; "
+    + "let share_dir = " + $share_lit + "; "
+    + "let is_dry = " + $dry_lit + "; "
+    + "let c = cleanup-unwanted-omarchy-agents --clean-config-dirs --home $home_dir" + $mise_flag + $dry_flag + "; "
+    + "mut mise_cleaned = false; mut opn_deployed = false; "
+    + "if (not $is_dry) and ($share_dir | path exists) { "
+    + "let mise_sh = $share_dir | path join 'install' 'user' 'mise.sh'; "
+    + "if ($mise_sh | path exists) { try { let orig = open --raw $mise_sh; let cleaned = strip-unwanted-omarchy-mise-lines $orig; if $cleaned != $orig { $cleaned | collect | save --force $mise_sh; $mise_cleaned = true } } catch { } }; "
+    + "let opn_path = $share_dir | path join 'bin' 'omarchy-agent-opn'; "
+    + "let expected_opn = build-omarchy-agent-opn-script; "
+    + "let opn_stale = if ($opn_path | path exists) { (try { open --raw $opn_path } catch { '' }) != $expected_opn } else { true }; "
+    + "let agent_path = $share_dir | path join 'bin' 'omarchy-agent'; "
+    + "let agent_stale = if ($agent_path | path exists) { let a_orig = try { open --raw $agent_path } catch { '' }; (patch-omarchy-agent-script $a_orig) != $a_orig } else { false }; "
+    + "let def_agent_path = $share_dir | path join 'bin' 'omarchy-default-agent'; "
+    + "let def_agent_stale = if ($def_agent_path | path exists) { let d_orig = try { open --raw $def_agent_path } catch { '' }; (patch-omarchy-default-agent-script $d_orig) != $d_orig } else { false }; "
+    + "let def_cfg = $home_dir | path join '.config' 'omarchy' 'defaults' 'agent'; "
+    + "let def_cfg_stale = if ($def_cfg | path exists) { (try { open --raw $def_cfg } catch { '' }) != \"opencode\\n\" } else { true }; "
+    + "let needs_opn_deploy = $opn_stale or $agent_stale or $def_agent_stale or $def_cfg_stale; "
+    + "if $needs_opn_deploy { try { deploy-omarchy-opn-launcher $share_dir --home $home_dir --skip-system-symlink; $opn_deployed = true } catch { } } "
+    + "}; "
+    + "{ cleanup: $c, mise_sh_cleaned: $mise_cleaned, opn_launcher_deployed: $opn_deployed } | to json --raw"
+  )
+
+  let res = try {
+    ^nu --no-config-file --no-std-lib -c $sub_cmd | complete
+  } catch { |err|
+    { exit_code: 1, stdout: "", stderr: ($err.msg | default "subshell failed") }
+  }
+
+  if $res.exit_code != 0 {
+    let err_txt = $res.stderr | str trim
+    print (echo-y $"Warning: Omarchy agent cleanup returned exit=($res.exit_code): ($err_txt)")
+    return {
+      status: "error"
+      dry_run: $dry_run
+      helper_path: $helper_script
+      mise_sh_cleaned: false
+      opn_launcher_deployed: false
+      cleanup_result: null
+      error: $err_txt
+    }
+  }
+
+  let payload = try {
+    $res.stdout | from json
+  } catch { |err|
+    print (echo-y $"Warning: Failed parsing Omarchy agent cleanup JSON: ($err.msg)")
+    return {
+      status: "error"
+      dry_run: $dry_run
+      helper_path: $helper_script
+      mise_sh_cleaned: false
+      opn_launcher_deployed: false
+      cleanup_result: null
+      error: $err.msg
+    }
+  }
+
+  if (not $dry_run) and (not $skip_system_symlink) {
+    let opn_launcher = $share_dir | path join "bin" "omarchy-agent-opn"
+    let sys_link = "/usr/local/bin/omarchy-agent-opn"
+    if ($opn_launcher | path exists) {
+      let current_target = try { ^readlink -f $sys_link | complete | get stdout | str trim } catch { "" }
+      let expected_target = try { ^readlink -f $opn_launcher | complete | get stdout | str trim } catch { $opn_launcher }
+      if $current_target != $expected_target {
+        do { ^sudo ln -sfn $opn_launcher $sys_link } | complete | ignore
+      }
+    }
+  }
+
+  {
+    status: (if $dry_run { "dry_run" } else { "ok" })
+    dry_run: $dry_run
+    helper_path: $helper_script
+    mise_sh_cleaned: ($payload.mise_sh_cleaned? | default false)
+    opn_launcher_deployed: ($payload.opn_launcher_deployed? | default false)
+    cleanup_result: ($payload.cleanup? | default null)
+    error: null
+  }
+}
+
+# Orchestrate all CachyOS post-upgrade prune steps with fault isolation across categories.
+export def run-cachyos-post-upgrade-prune [
+  --dry-run # Preview prune actions without mutating system or files
+  --manifest-path: string = "" # Optional explicit path to cachyos_prune_manifest.json
+  --backups-dir: string = "" # Optional override for Backups/linux directory
+  --home: string = "" # Optional override for $env.HOME (for testing)
+  --system-app-dir: string = "" # Optional override for /usr/share/applications (for testing)
+  --skip-packages # Skip pacman bloat package re-check
+  --skip-agents # Skip Omarchy mise agent cleanup
+  --skip-desktop-db # Skip invoking update-desktop-database
+]: nothing -> record {
+  let manifest = load-cachyos-prune-manifest --manifest-path $manifest_path --backups-dir $backups_dir
+
+  let bloat_res = if $skip_packages {
+    { dry_run: $dry_run, detected: [], would_remove: [], removed: [], failed: [] }
+  } else {
+    try {
+      prune-cachyos-bloat-packages $manifest.bloat_packages --dry-run=$dry_run
+    } catch { |err|
+      print (echo-y $"Warning: Bloat package prune step failed: ($err.msg)")
+      { dry_run: $dry_run, detected: [], would_remove: [], removed: [], failed: [] }
+    }
+  }
+
+  let desktop_res = try {
+    prune-cachyos-desktops $manifest --home $home --system-app-dir $system_app_dir --dry-run=$dry_run --skip-desktop-db=$skip_desktop_db
+  } catch { |err|
+    print (echo-y $"Warning: Desktop/webapp prune step failed: ($err.msg)")
+    {
+      dry_run: $dry_run
+      webapps: []
+      webapp_icons: []
+      ghost_desktops: []
+      autostart_files: []
+      nodisplay_overrides: []
+      mailto_cleaned: false
+      mailto_removed_handlers: []
+      desktop_db_refreshed: false
+    }
+  }
+
+  let agent_res = if $skip_agents {
+    { status: "skipped", dry_run: $dry_run, helper_path: "", mise_sh_cleaned: false, opn_launcher_deployed: false, cleanup_result: null, error: null }
+  } else {
+    try {
+      prune-cachyos-omarchy-agents --home $home --backups-dir $backups_dir --dry-run=$dry_run
+    } catch { |err|
+      print (echo-y $"Warning: Omarchy agent cleanup step failed: ($err.msg)")
+      { status: "error", dry_run: $dry_run, helper_path: "", mise_sh_cleaned: false, opn_launcher_deployed: false, cleanup_result: null, error: $err.msg }
+    }
+  }
+
+  let total_changes = (
+    ($bloat_res.detected | length)
+    + ($desktop_res.webapps | length)
+    + ($desktop_res.webapp_icons | length)
+    + ($desktop_res.ghost_desktops | length)
+    + ($desktop_res.autostart_files | length)
+    + ($desktop_res.nodisplay_overrides | length)
+    + (if $desktop_res.mailto_cleaned { 1 } else { 0 })
+    + (if ($agent_res.mise_sh_cleaned? | default false) { 1 } else { 0 })
+    + (if ($agent_res.opn_launcher_deployed? | default false) { 1 } else { 0 })
+  )
+  if $dry_run {
+    print (echo-g $"[DRY-RUN] CachyOS prune summary: ($total_changes) item\(s\) flagged \(manifest=($manifest.manifest_source)\)")
+  } else if $total_changes == 0 {
+    print (echo-g $"✓ CachyOS post-upgrade prune clean \(0 mutations, manifest=($manifest.manifest_source)\)")
+  } else {
+    print (echo-g $"✓ CachyOS post-upgrade prune finished \(($total_changes) item\(s\), manifest=($manifest.manifest_source)\)")
+  }
+
+  {
+    manifest_source: $manifest.manifest_source
+    dry_run: $dry_run
+    bloat_packages: $bloat_res
+    webapps: $desktop_res.webapps
+    webapp_icons: $desktop_res.webapp_icons
+    ghost_desktops: $desktop_res.ghost_desktops
+    autostart_files: $desktop_res.autostart_files
+    nodisplay_overrides: $desktop_res.nodisplay_overrides
+    mailto_cleaned: $desktop_res.mailto_cleaned
+    omarchy_agents: $agent_res
+    desktop_db_refreshed: $desktop_res.desktop_db_refreshed
+  }
+}
+
 # Determine whether `sudo chwd -a -f` should run to sync CachyOS hardware profiles
 # (e.g., migrating to `cachyos-drm-awaiter` or when explicitly requested via `--chwd-sync`).
 export def cachyos-chwd-sync-needed [has_chwd: bool, has_drm_awaiter: bool, chwd_sync_flag: bool]: nothing -> bool {
   $has_chwd and ($chwd_sync_flag or (not $has_drm_awaiter))
 }
 
-def run-cachyos-workflow [skip_mirrors: bool, skip_cache_cleanup: bool, skip_aur: bool, dry_run: bool, chwd_sync: bool = false]: nothing -> any {
+# Determine whether CachyOS post-upgrade re-pruning should run after system/Omarchy updates.
+export def cachyos-post-prune-needed [interrupted: bool, skip_prune: bool]: nothing -> bool {
+  (not $interrupted) and (not $skip_prune)
+}
+
+def run-cachyos-workflow [skip_mirrors: bool, skip_cache_cleanup: bool, skip_aur: bool, dry_run: bool, chwd_sync: bool = false, skip_prune: bool = false]: nothing -> any {
   if not $skip_mirrors {
     let mirror_tool = if (which cachyos-rate-mirrors | is-not-empty) {
       "cachyos-rate-mirrors"
@@ -1171,6 +1968,14 @@ def run-cachyos-workflow [skip_mirrors: bool, skip_cache_cleanup: bool, skip_aur
     }
     if (cachyos-chwd-sync-needed $has_chwd $has_drm_awaiter $chwd_sync) {
       run-with-dry-run "sudo chwd -a -f" $dry_run
+    }
+    if (cachyos-post-prune-needed ($diag.interrupted? | default false) $skip_prune) {
+      print (echo-g "Running CachyOS post-upgrade prune check...")
+      try {
+        run-cachyos-post-upgrade-prune --dry-run=$dry_run | ignore
+      } catch { |err|
+        print (echo-y $"Warning: CachyOS post-upgrade prune encountered an issue: ($err.msg)")
+      }
     }
   }
 
@@ -1284,9 +2089,9 @@ def run-common-operations [dry_run: bool, cargo_aps: bool]: nothing -> nothing {
 # Update and upgrade system packages, auto-detecting OS (Ubuntu/CachyOS/Arch) via sys host.
 # Applies the proper workflow: Ubuntu uses nala/apt, CachyOS/Arch use pacman + cachy-rate-mirrors/paccache/AUR helpers.
 # Common operations (snap, flatpak, fwupdmgr, rustup, stack, cargo) run on all OSes.
-# CachyOS extended: --npm-pkgs, --go-pkgs, --cargo-pkgs, --uv-tools, --git-tools, --r-pkgs, --git-repos, --ollama-models, --fonts, --omarchy, --chwd-sync, --all
-# Flags: --old (Ubuntu apt), --cargo_aps (cargo update), --skip-mirrors/cache-cleanup/aur, --dry-run, --chwd-sync, CachyOS category flags, --all
-export def supgrade [--old(-o),--cargo_aps(-c),--skip-mirrors,--skip-cache-cleanup,--skip-aur,--dry-run, --npm-pkgs, --go-pkgs, --cargo-pkgs, --uv-tools, --git-tools, --r-pkgs, --git-repos, --ollama-models, --fonts, --omarchy, --chwd-sync, --all] {
+# CachyOS extended: --npm-pkgs, --go-pkgs, --cargo-pkgs, --uv-tools, --git-tools, --r-pkgs, --git-repos, --ollama-models, --fonts, --omarchy, --chwd-sync, --skip-prune, --all
+# Flags: --old (Ubuntu apt), --cargo_aps (cargo update), --skip-mirrors/cache-cleanup/aur/prune, --dry-run, --chwd-sync, CachyOS category flags, --all
+export def supgrade [--old(-o),--cargo_aps(-c),--skip-mirrors,--skip-cache-cleanup,--skip-aur,--skip-prune,--dry-run, --npm-pkgs, --go-pkgs, --cargo-pkgs, --uv-tools, --git-tools, --r-pkgs, --git-repos, --ollama-models, --fonts, --omarchy, --chwd-sync, --all] {
   let os = detect-os
   print (echo-g $"Detected OS: ($os)")
 
@@ -1305,7 +2110,7 @@ export def supgrade [--old(-o),--cargo_aps(-c),--skip-mirrors,--skip-cache-clean
 
   let workflow_result = (match $workflow.name {
     "ubuntu" => { run-ubuntu-workflow $old $dry_run; null },
-    "cachyos" => { run-cachyos-workflow $skip_mirrors $skip_cache_cleanup $skip_aur $dry_run $chwd_sync },
+    "cachyos" => { run-cachyos-workflow $skip_mirrors $skip_cache_cleanup $skip_aur $dry_run $chwd_sync $skip_prune },
     "arch" => { run-arch-workflow $skip_cache_cleanup $skip_aur $dry_run; null },
     _ => { run-ubuntu-workflow $old $dry_run; null }
   })
@@ -1333,10 +2138,18 @@ export def supgrade [--old(-o),--cargo_aps(-c),--skip-mirrors,--skip-cache-clean
         try { apps-update omarchy } catch {|e| print (echo-y $"apps-update omarchy failed: ($e.msg)"); null }
       })
       if (omarchy-halt-needed $omarchy_result) { return }
+      if (cachyos-post-prune-needed ($omarchy_result.interrupted? | default false) $skip_prune) {
+        print (echo-g "Running CachyOS post-upgrade prune check...")
+        try {
+          run-cachyos-post-upgrade-prune --dry-run=$dry_run | ignore
+        } catch { |err|
+          print (echo-y $"Warning: CachyOS post-upgrade prune encountered an issue: ($err.msg)")
+        }
+      }
     }
     if $all { print (echo-g "Running language runtimes update..."); run-cachyos-language-runtimes $dry_run }
   } else {
-    if ($all or $npm_pkgs or $go_pkgs or $cargo_pkgs or $uv_tools or $git_tools or $r_pkgs or $git_repos or $ollama_models or $fonts or $omarchy or $chwd_sync) {
+    if ($all or $npm_pkgs or $go_pkgs or $cargo_pkgs or $uv_tools or $git_tools or $r_pkgs or $git_repos or $ollama_models or $fonts or $omarchy or $chwd_sync or $skip_prune) {
       print (echo-y "Warning: CachyOS-specific flags ignored on non-CachyOS workflow")
     }
   }
@@ -2927,6 +3740,14 @@ export def "apps-update fonts-nerd" [--dry-run]: nothing -> nothing {
   print (echo-g "Fonts update complete")
 }
 
+# Prune unwanted Omarchy web apps, ghost/autostart launchers, bloat packages, NoDisplay overrides, and Omarchy mise agents on CachyOS
+export def "apps-update cachyos-prune" [
+  --dry-run # Preview prune actions without mutating system or files
+  --manifest-path: string = "" # Optional override path to cachyos_prune_manifest.json
+]: nothing -> record {
+  run-cachyos-post-upgrade-prune --dry-run=$dry_run --manifest-path $manifest_path
+}
+
 #update omarchy framework
 @category sudo
 export def "apps-update omarchy" [--dry-run]: nothing -> any {
@@ -3828,6 +4649,77 @@ export def patch-context-mode-agy-plugin [
   }
 }
 
+# Move stale OpenCode 1.x context-mode package caches into a timestamped backup dir.
+export def cleanup-stale-opencode-context-mode-cache [
+  --cache-dir: string = ""
+  --backup-dir: string = ""
+]: nothing -> record<moved: int, backup_dir: string> {
+  let cache = if ($cache_dir | is-empty) { "~/.cache/opencode/packages" | path expand } else { $cache_dir }
+  if not ($cache | path exists) { return { moved: 0, backup_dir: "" } }
+  let stale = (glob ($cache | path join "context-mode*"))
+  if ($stale | is-empty) { return { moved: 0, backup_dir: "" } }
+  let bk = if ($backup_dir | is-empty) {
+    let stamp = (date now | format date '%Y%m%d%H%M%S')
+    "~/.context-mode/backups" | path expand | path join $"opencode-packages-($stamp)"
+  } else { $backup_dir }
+  mkdir $bk
+  mut moved = 0
+  for d in $stale {
+    let res = (do { ^mv $d ($bk | path join ($d | path basename)) } | complete)
+    if $res.exit_code == 0 { $moved = $moved + 1 }
+  }
+  { moved: $moved, backup_dir: $bk }
+}
+
+# Ensure OpenCode v2 has context-mode under mcp.servers with host node/server paths.
+export def ensure-opencode-context-mode-mcp-entry [
+  --config-path: string = ""
+  --node-bin: string = ""
+  --server-path: string = ""
+]: nothing -> bool {
+  let cfg = if ($config_path | is-empty) { "~/.config/opencode/opencode.json" | path expand } else { $config_path }
+  if not ($cfg | path exists) { return false }
+  let node = if ($node_bin | is-not-empty) { $node_bin } else {
+    try { which node | get -o 0.path | default "" } catch { "" }
+  }
+  let server = if ($server_path | is-not-empty) { $server_path } else {
+    let root = (try { ^npm root -g | str trim } catch { "" })
+    if ($root | is-not-empty) { $root | path join "context-mode" "server.mjs" } else { "" }
+  }
+  if ($node | is-empty) or ($server | is-empty) or (not ($server | path exists)) { return false }
+  let raw = (open --raw $cfg)
+  let doc = (try { $raw | from json } catch { return false })
+  let mcp = ($doc | get -o mcp | default {})
+  let servers = ($mcp | get -o servers | default {})
+  let legacy = ($mcp | get -o context-mode | default null)
+  let existing = ($servers | get -o context-mode | default null)
+  let base_entry = if ($existing != null) { $existing } else if ($legacy != null) { $legacy } else { { type: "local", enabled: true } }
+  let entry = ($base_entry | upsert command [$node $server "--agent" "opencode"] | upsert type "local")
+  let mcp_without_legacy = if ("context-mode" in ($mcp | columns)) { $mcp | reject context-mode } else { $mcp }
+  let updated_doc = ($doc | upsert mcp ($mcp_without_legacy | upsert servers ($servers | upsert context-mode $entry)))
+  let new_raw = ($updated_doc | to json)
+  if ($new_raw != $raw) {
+    $new_raw | save -f $cfg
+    true
+  } else {
+    false
+  }
+}
+
+# Update and verify the context-mode plugin inside OpenCode v2.
+export def update-opencode-context-mode-plugin [] {
+  if (which opencode | is-empty) { return false }
+  let upd = (do { ^opencode plugin update context-mode } | complete)
+  if $upd.exit_code != 0 {
+    print (echo-y $"Warning updating OpenCode context-mode plugin: ($upd.stderr | str trim)")
+  }
+  let chk = (do { ^opencode plugin check } | complete)
+  if $chk.exit_code != 0 {
+    print (echo-y $"Warning: opencode plugin check failed: ($chk.stderr | str trim)")
+  }
+  $upd.exit_code == 0
+}
+
 # Update context-mode MCP server
 export def "apps-update context-mode" [] {
   run-npm update -g context-mode
@@ -3850,23 +4742,40 @@ export def "apps-update context-mode" [] {
     }
   }
 
+  # Ensure context-mode is registered in the OpenCode plugin array before updating the plugin
+  let opencode_config = "~/.config/opencode/opencode.json" | path expand
+  if ($opencode_config | path exists) {
+    try {
+      let config = open $opencode_config
+      let plugins = $config | get -o plugins | default []
+      if not ("context-mode" in $plugins) {
+        $config | upsert plugins ($plugins | append "context-mode") | save -f $opencode_config
+        print "context-mode plugin registered in ~/.config/opencode/opencode.json"
+      }
+    } catch { |err| print (echo-y $"Warning registering context-mode plugin: ($err.msg)") }
+  }
+
+  # Update context-mode plugin inside OpenCode v2, ensure MCP entry, clean stale package cache and reload service
+  try {
+    update-opencode-context-mode-plugin | ignore
+    ensure-opencode-context-mode-mcp-entry | ignore
+    let cleaned = (cleanup-stale-opencode-context-mode-cache)
+    if $cleaned.moved > 0 {
+      print (echo-g $"Moved ($cleaned.moved) stale OpenCode context-mode cache dir(s) to ($cleaned.backup_dir)")
+    }
+    let svc_status = (do { ^opencode service status } | complete)
+    if $svc_status.exit_code == 0 {
+      do { ^opencode service restart } | complete | ignore
+    }
+  } catch { |err|
+    print (echo-y $"Warning: OpenCode context-mode plugin update/cleanup failed: ($err.msg)")
+  }
+
   # Run context-mode repair non-interactively
   try {
     context-mode setup --repair --yes
   } catch { |err|
     print (echo-y $"Warning: context-mode setup --repair failed: ($err.msg)")
-  }
-
-  # Ensure context-mode is registered in the OpenCode plugin array
-  let opencode_config = "~/.config/opencode/opencode.json" | path expand
-  if ($opencode_config | path exists) {
-    let config = open $opencode_config
-    let plugins = $config | get -o plugins | default []
-    if not ("context-mode" in $plugins) {
-      let updated_plugins = $plugins | append "context-mode"
-      $config | upsert plugins $updated_plugins | save -f $opencode_config
-      print "context-mode plugin registered in ~/.config/opencode/opencode.json"
-    }
   }
 
   let npm_root = (try { npm root -g | str trim | path expand } catch { "" })

@@ -20,6 +20,11 @@ def main [user:string = "kira"] {
 	}
 }
 
+# Resolve the current username safely even under minimal cron environments where USER is unset.
+export def resolve-current-user []: nothing -> string {
+  $env.USER? | default ($env.LOGNAME? | default (^whoami | str trim))
+}
+
 #list all files and save it to json in Dropbox/Directorios
 export def lister [file:string] {
   let file = ["~/Dropbox/Directorios" $"($file).json"] | path join | path expand
@@ -40,11 +45,12 @@ export def lister [file:string] {
 
   let last = $df | reject name | update size {into int} | polars into-df
 
+  let current_user = resolve-current-user
   let df = $df
     | each {|file| 
       $file
       | get name 
-      | parse $"{origin}/($env.USER)/{location}/{rest}"
+      | parse $"{origin}/($current_user)/{location}/{rest}"
       }
     | flatten
    

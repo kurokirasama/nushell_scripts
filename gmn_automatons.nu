@@ -251,9 +251,9 @@ export def --env "opn cron" [
   let model_value = if (not $ollama) and ($actual_model | is-not-empty) { $actual_model } else { "" }
 
   if $ollama {
-    if $build { opn profile $profile --ollama --build } else { opn profile $profile --ollama }
+    if $build { opn profile $profile --ollama --build --quiet } else { opn profile $profile --ollama --quiet }
   } else {
-    if $build { opn profile $profile --build --model $model_value } else { opn profile $profile --model $model_value }
+    if $build { opn profile $profile --build --model $model_value --quiet } else { opn profile $profile --model $model_value --quiet }
   }
 
   let opn_bin = $env.HOME | path join .opencode bin opencode
